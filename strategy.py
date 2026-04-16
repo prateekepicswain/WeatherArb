@@ -1,0 +1,285 @@
+"""Strategy engine for WeatherArb.
+
+Takes weather contracts and NOAA exceedance probabilities, identifies
+mispricings, sizes positions via fractional Kelly, and ranks signals.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import date, datetime
+
+from simmer_sdk.sizing import expected_value, size_position
+
+from config import CITY_TIERS, Config
+from depth import effective_fill_price, fetch_orderbook, max_safe_bet, calculate_depth
+from scanner import WeatherContract
+
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Signal:
+    """A trading signal produced by evaluating a contract against NOAA data."""
+
+    contract: WeatherContract
+    noaa_prob: float        # NOAA-estimated probability the event occurs
+    market_price: float     # market YES price for the chosen side
+    edge: float             # noaa_prob - market_price (for YES); symmetric for NO
+    side: str               # "yes" or "no"
+    ev: float               # expected value per dollar risked
+    suggested_amount: float # Kelly-sized position in dollars
+    city_tier: str          # "A", "B", or "C"
+    confidence: str         # "high", "medium", or "low"
+    # Depth-aware fields (populated after orderbook analysis)
+    max_fillable: float | None = None       # max USD fillable from book depth
+    effective_price: float | None = None    # VWAP fill price for suggested_amount
+    slippage: float | None = None           # effective_price - best_price
+    depth_available: float | None = None    # total USD on our side of book
+
+
+# ---------------------------------------------------------------------------
+# Confidence classification
+# ---------------------------------------------------------------------------
+
+_CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+def _classify_confidence(edge: float, city_tier: str) -> str:
+    """Assign confidence based on edge magnitude and city forecast reliability."""
+    if edge >= 0.25 and city_tier in ("A", "B"):
+        return "high"
+    if edge >= 0.15:
+        return "medium"
+    return "low"
+
+
+# ---------------------------------------------------------------------------
+# Core evaluation
+# ---------------------------------------------------------------------------
+
+
+def evaluate_contract(
+    contract: WeatherContract,
+    noaa_prob: float,
+    config: Config,
+) -> Signal | None:
+    """Evaluate a single contract against the NOAA probability estimate.
+
+    Returns a Signal when a tradeable edge exists, or None otherwise.
+    """
+    # ---- Forecast horizon gate ----
+    try:
+        contract_date = date.fromisoformat(contract.date)
+    except ValueError:
+        return None
+
+    days_out = (contract_date - date.today()).days
+    if days_out < 0 or days_out > config.max_forecast_days:
+        return None
+
+    # ---- Edge calculation for both sides ----
+    yes_edge = noaa_prob - contract.yes_price
+    no_edge = (1.0 - noaa_prob) - contract.no_price
+
+    # Pick the side with the larger edge
+    if yes_edge >= no_edge:
+        side = "yes"
+        edge = yes_edge
+        p_win = noaa_prob
+        market_price = contract.yes_price
+    else:
+        side = "no"
+        edge = no_edge
+        p_win = 1.0 - noaa_prob
+        market_price = contract.no_price
+
+    # ---- Minimum edge filter ----
+    if edge < config.min_edge:
+        return None
+
+    # ---- EV and position sizing ----
+    ev = expected_value(p_win, market_price)
+
+    suggested_amount = size_position(
+        p_win=p_win,
+        market_price=market_price,
+        bankroll=config.bankroll,
+        method="fractional_kelly",
+        kelly_multiplier=config.kelly_multiplier,
+        min_ev=0.0,
+    )
+
+    # Cap at max allowable fraction of bankroll
+    max_amount = config.max_position_fraction * config.bankroll
+    suggested_amount = min(suggested_amount, max_amount)
+
+    # Don't emit a signal for zero-size positions
+    if suggested_amount <= 0:
+        return None
+
+    # ---- Confidence ----
+    city_tier = CITY_TIERS.get(contract.city, "C")
+    confidence = _classify_confidence(edge, city_tier)
+
+    return Signal(
+        contract=contract,
+        noaa_prob=noaa_prob,
+        market_price=market_price,
+        edge=round(edge, 4),
+        side=side,
+        ev=round(ev, 4),
+        suggested_amount=round(suggested_amount, 2),
+        city_tier=city_tier,
+        confidence=confidence,
+    )
+
+
+logger = logging.getLogger(__name__)
+
+# Maximum slippage as a fraction of edge before we reject the signal.
+_MAX_SLIPPAGE_EDGE_RATIO = 0.50
+
+
+def apply_depth_constraints(signal: Signal) -> Signal | None:
+    """Enrich a signal with orderbook depth data and cap position size.
+
+    Fetches the orderbook for the signal's contract (requires a token ID),
+    calculates max safe bet, effective fill price, and slippage.  Caps
+    ``suggested_amount`` at the orderbook-determined max.  Returns None
+    if the signal is un-tradeable (no token ID, insufficient depth, or
+    slippage eats more than 50 % of edge).
+    """
+    contract = signal.contract
+    token_id = contract.yes_token_id if signal.side == "yes" else contract.no_token_id
+
+    if not token_id:
+        logger.debug("No token ID for %s side=%s — skipping depth check", contract.market_id, signal.side)
+        return signal  # pass through un-enriched; we can still paper-trade via simmer
+
+    book_side = "buy_yes" if signal.side == "yes" else "buy_no"
+
+    try:
+        book = fetch_orderbook(token_id)
+    except RuntimeError as exc:
+        logger.warning("Orderbook fetch failed for %s: %s", token_id[:20], exc)
+        return signal
+
+    # Total book depth
+    depth_info = calculate_depth(book, book_side, price_limit=signal.market_price + 0.10)
+    signal.depth_available = round(depth_info.total_usd, 2)
+
+    # Max safe bet (75% of available liquidity below our price limit)
+    safe = max_safe_bet(book, book_side, price_limit=signal.market_price + 0.05)
+    signal.max_fillable = safe
+
+    if safe <= 0:
+        logger.info("No fillable depth for %s %s — dropping signal", contract.city, contract.market_id[:12])
+        return None
+
+    # Cap suggested amount at book depth
+    original_amount = signal.suggested_amount
+    signal.suggested_amount = min(signal.suggested_amount, safe)
+
+    # Effective fill price for the (possibly capped) amount
+    eff = effective_fill_price(book, book_side, signal.suggested_amount)
+    signal.effective_price = eff
+
+    if eff is not None and depth_info.best_price > 0:
+        signal.slippage = round(eff - depth_info.best_price, 6)
+
+        # Slippage guard: reject if slippage eats too much of the edge
+        if signal.edge > 0 and signal.slippage / signal.edge > _MAX_SLIPPAGE_EDGE_RATIO:
+            logger.info(
+                "Slippage %.4f eats %.0f%% of edge %.4f for %s — dropping",
+                signal.slippage, 100 * signal.slippage / signal.edge,
+                signal.edge, contract.city,
+            )
+            return None
+
+    if signal.suggested_amount < original_amount:
+        logger.info(
+            "Capped %s from $%.2f to $%.2f (book depth $%.2f)",
+            contract.city, original_amount, signal.suggested_amount, safe,
+        )
+
+    return signal
+
+
+# ---------------------------------------------------------------------------
+# Ranking
+# ---------------------------------------------------------------------------
+
+
+def rank_signals(signals: list[Signal]) -> list[Signal]:
+    """Sort signals by confidence then edge, dropping low-confidence entries."""
+    filtered = [s for s in signals if s.confidence != "low"]
+    filtered.sort(key=lambda s: (_CONFIDENCE_ORDER[s.confidence], -s.edge))
+    return filtered
+
+
+# ---------------------------------------------------------------------------
+# Display
+# ---------------------------------------------------------------------------
+
+
+def format_signal_table(signals: list[Signal]) -> str:
+    """Return a human-readable table of trading signals."""
+    if not signals:
+        return "No signals."
+
+    # Check if any signals have depth data
+    has_depth = any(s.depth_available is not None for s in signals)
+
+    headers = [
+        "City",
+        "Date",
+        "Threshold",
+        "Side",
+        "Mkt",
+        "NOAA",
+        "Edge",
+        "Amount",
+        "Conf",
+    ]
+    if has_depth:
+        headers += ["Depth", "Slip", "AdjEdge"]
+
+    rows: list[list[str]] = []
+    for s in signals:
+        row = [
+            s.contract.city,
+            s.contract.date,
+            f"{s.contract.threshold_f:.0f}F",
+            s.side.upper(),
+            f"{s.market_price:.2f}",
+            f"{s.noaa_prob:.2f}",
+            f"{s.edge:+.2f}",
+            f"${s.suggested_amount:.2f}",
+            s.confidence[:3],
+        ]
+        if has_depth:
+            depth_str = f"${s.depth_available:.0f}" if s.depth_available is not None else "—"
+            slip_str = f"{s.slippage:+.3f}" if s.slippage is not None else "—"
+            adj_edge = s.edge - (s.slippage or 0)
+            adj_str = f"{adj_edge:+.2f}" if s.slippage is not None else f"{s.edge:+.2f}"
+            row += [depth_str, slip_str, adj_str]
+        rows.append(row)
+
+    # Compute column widths
+    col_widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            col_widths[i] = max(col_widths[i], len(cell))
+
+    def _fmt_row(cells: list[str]) -> str:
+        return "  ".join(cell.ljust(col_widths[i]) for i, cell in enumerate(cells))
+
+    lines = [_fmt_row(headers), "-" * sum(col_widths) + "-" * (2 * (len(headers) - 1))]
+    for row in rows:
+        lines.append(_fmt_row(row))
+
+    return "\n".join(lines)

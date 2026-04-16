@@ -1,0 +1,12 @@
+.venv/
+.env
+.env.*
+!.env.template
+__pycache__/
+*.pyc
+*.pem
+*.key
+logs/
+state/
+.idea/
+.vscode/

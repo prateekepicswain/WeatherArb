@@ -1,0 +1,216 @@
+"""WeatherArb — weather contract arbitrage via NOAA ensemble forecasts.
+
+Usage:
+    python main.py              # Scan for opportunities and display signals
+    python main.py --trade      # Scan and execute paper trades on signals
+    python main.py --import     # Import external weather markets first, then scan
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+
+from simmer_sdk import SimmerClient
+
+from backtest import run_backtest_cycle, run_backtest_scan, score_predictions
+from config import CITY_COORDS, Config
+from noaa import estimate_probability, get_forecast
+from scanner import discover_weather_contracts, discover_clob_weather_contracts, import_and_discover
+from strategy import apply_depth_constraints, evaluate_contract, format_signal_table, rank_signals
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("weatherarb")
+
+
+def build_client(config: Config) -> SimmerClient:
+    """Initialise a SimmerClient from config."""
+    live = config.mode == "live"
+    return SimmerClient(
+        api_key=config.simmer_api_key,
+        venue=config.venue,
+        private_key=config.wallet_private_key or None,
+        live=live,
+        starting_balance=config.bankroll,
+    )
+
+
+def scan(config: Config, do_import: bool = False, use_clob: bool = False) -> list | None:
+    """Scan for weather contracts, compare to NOAA, and display signals."""
+
+    # --- Discover contracts ---
+    if use_clob:
+        logger.info("Discovering weather contracts via CLOB API...")
+        contracts = discover_clob_weather_contracts()
+    else:
+        client = build_client(config)
+        logger.info("Discovering weather contracts via simmer (import=%s)...", do_import)
+        if do_import:
+            contracts = import_and_discover(client, min_volume=config.min_volume)
+        else:
+            contracts = discover_weather_contracts(client, min_volume=config.min_volume)
+
+    if not contracts:
+        logger.info("No weather contracts found.")
+        return None
+
+    logger.info("Found %d weather contracts.", len(contracts))
+    for c in contracts[:10]:  # show first 10
+        logger.info("  %s | %s | %.0f°F [%s] | %s | YES=%.2f",
+                     c.city, c.date, c.threshold_f, c.market_type,
+                     c.market_id[:12], c.yes_price)
+    if len(contracts) > 10:
+        logger.info("  ... and %d more", len(contracts) - 10)
+
+    # --- Evaluate each contract against NOAA ---
+    signals = []
+    for c in contracts:
+        if c.city not in CITY_COORDS:
+            logger.warning("City %r not in CITY_COORDS — skipping %s", c.city, c.market_id)
+            continue
+
+        try:
+            noaa_kwargs: dict = {
+                "city": c.city,
+                "date": c.date,
+                "threshold": c.threshold_f,
+                "city_coords": CITY_COORDS,
+                "market_type": c.market_type,
+            }
+            if c.market_type in ("range", "exact"):
+                noaa_kwargs["threshold_hi"] = c.threshold_hi_f
+            noaa_prob = estimate_probability(**noaa_kwargs)
+        except ValueError as e:
+            logger.warning("NOAA lookup failed for %s: %s", c.market_id, e)
+            continue
+
+        signal = evaluate_contract(c, noaa_prob, config)
+        if signal is not None:
+            signals.append(signal)
+
+    # --- Rank pre-depth signals ---
+    ranked_raw = rank_signals(signals)
+
+    if ranked_raw:
+        print("\n--- Signals (before depth check) ---")
+        print(format_signal_table(ranked_raw))
+        print(f"\n{len(ranked_raw)} edge(s) found from {len(contracts)} contracts.")
+
+    # --- Apply depth constraints for contracts with token IDs ---
+    depth_enriched = []
+    depth_filtered = 0
+    for signal in signals:
+        result = apply_depth_constraints(signal)
+        if result is not None:
+            depth_enriched.append(result)
+        else:
+            depth_filtered += 1
+
+    if depth_filtered > 0:
+        logger.info(
+            "Depth check filtered %d/%d signals (thin books / high slippage)",
+            depth_filtered, len(signals),
+        )
+
+    # --- Rank and display fillable signals ---
+    ranked = rank_signals(depth_enriched)
+
+    if ranked:
+        print("\n--- Fillable signals (after depth check) ---")
+        print(format_signal_table(ranked))
+    elif ranked_raw:
+        print("\n--- No fillable signals ---")
+        print("All edges killed by thin orderbooks / high slippage.")
+        print("Weather markets currently have wide spreads (bids ~$0.01, asks ~$0.99).")
+        print("Consider: limit orders, simmer paper trading, or monitoring for new markets.")
+
+    print(f"\n{len(ranked)} tradeable / {len(ranked_raw)} total signal(s) from {len(contracts)} contracts.\n")
+
+    return ranked
+
+
+def trade(config: Config, do_import: bool = False, use_clob: bool = False,
+          confirmed_live: bool = False) -> None:
+    """Scan for signals and execute paper/live trades."""
+    if config.mode == "live" and not confirmed_live:
+        logger.error(
+            "MODE=live requires --confirm-live flag to execute real trades. "
+            "This is a safety check to prevent accidental live trading."
+        )
+        sys.exit(1)
+
+    ranked = scan(config, do_import=do_import, use_clob=use_clob)
+
+    if not ranked:
+        logger.info("No signals to trade.")
+        return
+
+    client = build_client(config)
+
+    for signal in ranked:
+        logger.info(
+            "Placing %s %s on %s (%s %.0f°F %s) — $%.2f",
+            config.mode.upper(),
+            signal.side.upper(),
+            signal.contract.city,
+            signal.contract.date,
+            signal.contract.threshold_f,
+            signal.contract.market_id[:12],
+            signal.suggested_amount,
+        )
+
+        try:
+            result = client.trade(
+                market_id=signal.contract.market_id,
+                side=signal.side,
+                amount=signal.suggested_amount,
+                source="sdk:weatherarb",
+                reasoning=(
+                    f"NOAA prob={signal.noaa_prob:.2f} vs market={signal.market_price:.2f} "
+                    f"edge={signal.edge:+.2f} confidence={signal.confidence}"
+                ),
+            )
+            if result.success:
+                logger.info(
+                    "  -> Filled %.2f shares @ %.2f (cost=$%.2f)",
+                    result.shares_bought, result.new_price, result.cost,
+                )
+            else:
+                logger.warning("  -> Trade failed: %s", result.error or result.skip_reason)
+        except Exception:
+            logger.exception("  -> Trade exception for %s", signal.contract.market_id)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="WeatherArb — weather contract arbitrage")
+    parser.add_argument("--trade", action="store_true", help="Execute trades on signals")
+    parser.add_argument("--import", dest="do_import", action="store_true",
+                        help="Import external weather markets before scanning")
+    parser.add_argument("--clob", action="store_true",
+                        help="Discover markets directly from Polymarket CLOB API (includes intl)")
+    parser.add_argument("--confirm-live", action="store_true",
+                        help="Required safety flag when MODE=live to confirm real trading")
+    args = parser.parse_args()
+
+    try:
+        config = Config.from_env()
+    except ValueError as e:
+        logger.error("Config error: %s", e)
+        sys.exit(1)
+
+    logger.info("WeatherArb starting — mode=%s venue=%s bankroll=$%.0f",
+                config.mode, config.venue, config.bankroll)
+
+    if args.trade:
+        trade(config, do_import=args.do_import, use_clob=args.clob,
+              confirmed_live=args.confirm_live)
+    else:
+        scan(config, do_import=args.do_import, use_clob=args.clob)
+
+
+if __name__ == "__main__":
+    main()
