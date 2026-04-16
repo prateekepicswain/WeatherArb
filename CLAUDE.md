@@ -104,3 +104,14 @@ Env vars from `.env` (gitignored). Template: `.env.template`.
 - Resolution source mismatch: NOAA grid points vs Wunderground weather stations (unquantified)
 - No test suite yet
 - `--backtest`/`--resolve`/`--score` CLI flags wired and working (2026-04-16)
+- Austin missing from CITY_COORDS (4 contracts skipped)
+- Calibration mid-range (20-70%) has poor sample size — need more data
+
+## Next Steps (as of 2026-04-16)
+1. **Accumulate v2 data** — cron running 10AM/6PM daily. Need 3-5 days before meaningful scoring.
+2. **Resolve + score** — after 2026-04-17, run `--resolve --score` to check v2 Brier vs v1's 0.40.
+3. **Per-city bias corrections** — v2 day-0 shows MAE=2.9F, Bias=-0.6F (slight cool). Tier B cities have -2.0F bias (model runs cold for London/Paris/Seoul/Toronto). Fit per-tier or per-city corrections once n >= 20 per city.
+4. **Add Austin** to CITY_COORDS (30.2672, -97.7431) — 4 contracts currently skipped.
+5. **Enforce daily loss limit** — `daily_loss_limit=0.15` exists in config but no state tracking.
+6. **Test suite** — unit tests for noaa probability functions, strategy edge calculation, backtest scoring.
+7. **Go live** — only after Brier < 0.25 and positive P&L over 50+ paper trades.
