@@ -14,10 +14,6 @@ import httpx
 
 OPEN_METEO_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 
-# NOAA GFS has a known warm bias for daily max temperature.
-# Subtract this from each ensemble member before threshold comparison.
-WARM_BIAS_F = 2.0
-
 # In-memory cache: (lat, lon) -> (timestamp, result)
 _ensemble_cache: dict[tuple[float, float], tuple[float, dict]] = {}
 _CACHE_TTL = 300  # 5 minutes
@@ -124,6 +120,41 @@ def compute_range_prob(members: list[float], lo: float, hi: float) -> float:
     return count / len(members)
 
 
+def compute_range_prob_smoothed(members: list[float], lo: float, hi: float) -> float:
+    """Gaussian approximation for range probability.
+
+    Fits a normal distribution to ensemble members and integrates over [lo, hi).
+    More stable than discrete member counting for narrow bands with 31 members.
+    """
+    if not members:
+        return 0.0
+    mu = statistics.mean(members)
+    sigma = max(statistics.stdev(members) if len(members) > 1 else 1.0, 0.5)
+    from math import erf, sqrt
+
+    def norm_cdf(x: float) -> float:
+        return 0.5 * (1 + erf((x - mu) / (sigma * sqrt(2))))
+
+    return norm_cdf(hi) - norm_cdf(lo)
+
+
+def get_ensemble_std(
+    city: str,
+    date: str,
+    city_coords: dict[str, tuple[float, float]],
+) -> float | None:
+    """Get ensemble standard deviation for a city/date.
+
+    Returns None if the date is not in the forecast range.
+    Uses cached forecast data from prior get_forecast/estimate_probability calls.
+    """
+    forecasts = get_forecast(city, city_coords)
+    for day in forecasts:
+        if day["date"] == date:
+            return day["std"]
+    return None
+
+
 def get_forecast(
     city: str,
     city_coords: dict[str, tuple[float, float]],
@@ -163,16 +194,17 @@ def estimate_probability(
     city_coords: dict[str, tuple[float, float]],
     market_type: str = "exceedance",
     threshold_hi: float | None = None,
+    bias_f: float = 0.0,
 ) -> float:
     """Estimate probability for a city's max temp on a given date.
 
     Supports three market types:
-        - "exceedance": P(temp >= threshold)
-        - "range":      P(threshold <= temp < threshold_hi)
-        - "exact":      P(threshold <= temp < threshold_hi)  (caller sets bounds)
+        - "exceedance": P(temp >= threshold)  — discrete member counting
+        - "range":      P(threshold <= temp < threshold_hi)  — Gaussian smoothed
+        - "exact":      P(threshold <= temp < threshold_hi)  — Gaussian smoothed
 
-    Applies warm bias correction (subtracts WARM_BIAS_F from each member) before
-    comparing against the threshold(s).
+    Applies configurable bias correction (subtracts ``bias_f`` from each member)
+    before comparing against the threshold(s).  Default is 0.0 (no correction).
 
     Args:
         city:         City name (must be a key in city_coords).
@@ -182,6 +214,8 @@ def estimate_probability(
         market_type:  One of "exceedance", "range", "exact". Defaults to "exceedance".
         threshold_hi: Upper bound in °F for range/exact markets (exclusive). Required
                       when market_type is "range" or "exact".
+        bias_f:       Degrees F to subtract from each ensemble member before comparison.
+                      Positive = correct for warm bias. Default 0.0 (no correction).
 
     Returns:
         Float between 0.0 and 1.0.
@@ -199,11 +233,11 @@ def estimate_probability(
 
     for day in forecasts:
         if day["date"] == date:
-            corrected = [v - WARM_BIAS_F for v in day["members"]]
+            corrected = [v - bias_f for v in day["members"]]
             if market_type == "exceedance":
                 return compute_exceedance_prob(corrected, threshold)
             elif market_type in ("range", "exact"):
-                return compute_range_prob(corrected, threshold, threshold_hi)  # type: ignore[arg-type]
+                return compute_range_prob_smoothed(corrected, threshold, threshold_hi)  # type: ignore[arg-type]
             else:
                 raise ValueError(
                     f"Unknown market_type '{market_type}'. "

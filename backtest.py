@@ -322,7 +322,9 @@ def score_predictions() -> dict | None:
         total_pnl += pnl
 
         actual_val = 1.0 if won else 0.0
-        brier_scores.append((trade["model_prob"] - actual_val) ** 2)
+        # Use P(our side wins) for Brier: model_prob for YES, 1-model_prob for NO
+        p_win = trade["model_prob"] if trade["side"] == "yes" else 1.0 - trade["model_prob"]
+        brier_scores.append((p_win - actual_val) ** 2)
 
     total_trades = wins + losses
 
@@ -344,7 +346,8 @@ def score_predictions() -> dict | None:
         )
 
         actual_val = 1.0 if won else 0.0
-        all_brier.append((pred["model_prob"] - actual_val) ** 2)
+        p_win = pred["model_prob"] if pred["side"] == "yes" else 1.0 - pred["model_prob"]
+        all_brier.append((p_win - actual_val) ** 2)
 
     # --- Build result ---
     trade_brier = sum(brier_scores) / len(brier_scores) if brier_scores else None
@@ -404,7 +407,8 @@ def score_predictions() -> dict | None:
                 pred["side"],
             )
             actual_val = 1.0 if won else 0.0
-            bin_idx = min(9, int(pred["model_prob"] * 10))
+            p_win = pred["model_prob"] if pred["side"] == "yes" else 1.0 - pred["model_prob"]
+            bin_idx = min(9, int(p_win * 10))
             bins.setdefault(bin_idx, []).append(actual_val)
 
         for b in range(10):

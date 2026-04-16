@@ -113,6 +113,8 @@ class Config:
     daily_loss_limit: float = 0.15
     bankroll: float = 500.0
     venue: str = "sim"                     # "sim" | "polymarket" | "kalshi"
+    warm_bias_f: float = 0.0               # ensemble bias correction (°F subtracted)
+    min_market_price: float = 0.08         # skip contracts priced below this
 
     def __repr__(self) -> str:
         return (
@@ -137,6 +139,10 @@ class Config:
             raise ValueError(f"mode must be 'paper' or 'live', got {self.mode!r}")
         if self.venue not in ("sim", "polymarket", "kalshi"):
             raise ValueError(f"venue must be 'sim', 'polymarket', or 'kalshi', got {self.venue!r}")
+        if not -10 <= self.warm_bias_f <= 10:
+            raise ValueError(f"warm_bias_f must be in [-10, 10], got {self.warm_bias_f}")
+        if not 0 < self.min_market_price <= 1.0:
+            raise ValueError(f"min_market_price must be in (0, 1], got {self.min_market_price}")
 
     @classmethod
     def from_env(cls) -> Config:
@@ -159,4 +165,6 @@ class Config:
             daily_loss_limit=float(os.getenv("DAILY_LOSS_LIMIT", "0.15")),
             bankroll=float(os.getenv("BANKROLL", "500")),
             venue=os.getenv("VENUE", "sim"),
+            warm_bias_f=float(os.getenv("WARM_BIAS_F", "0.0")),
+            min_market_price=float(os.getenv("MIN_MARKET_PRICE", "0.08")),
         )

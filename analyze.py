@@ -13,7 +13,6 @@ Usage:
 from __future__ import annotations
 
 import statistics
-import sys
 from datetime import date, timedelta
 
 import httpx
@@ -21,14 +20,13 @@ import httpx
 from config import CITY_COORDS, CITY_TIERS, Config
 from dotenv import load_dotenv
 from noaa import (
-    WARM_BIAS_F,
     compute_exceedance_prob,
     compute_range_prob,
     estimate_probability,
     fetch_ensemble,
 )
 from scanner import discover_clob_weather_contracts
-from strategy import evaluate_contract, apply_depth_constraints, rank_signals
+from strategy import evaluate_contract
 from backtest import (
     _check_outcome,
     _load_jsonl,
@@ -219,6 +217,7 @@ def analyze_full_landscape():
                 "threshold": c.threshold_f,
                 "city_coords": CITY_COORDS,
                 "market_type": c.market_type,
+                "bias_f": config.warm_bias_f,
             }
             if c.market_type in ("range", "exact"):
                 kwargs["threshold_hi"] = c.threshold_hi_f
@@ -284,6 +283,8 @@ def analyze_full_landscape():
 
 def analyze_historical_accuracy(days_back: int = 7):
     """Check GFS ensemble accuracy against archive actuals."""
+    config = Config.from_env()
+    bias_f = config.warm_bias_f
     today = date.today()
 
     print(f"\n{'='*70}")
@@ -347,7 +348,7 @@ def analyze_historical_accuracy(days_back: int = 7):
             if day0_idx is None:
                 continue
             members = raw["members"][day0_idx]
-            corrected = [v - WARM_BIAS_F for v in members]
+            corrected = [v - bias_f for v in members]
             ens_mean = statistics.mean(corrected)
         except Exception:
             continue
@@ -370,7 +371,7 @@ def analyze_historical_accuracy(days_back: int = 7):
         rmse = (statistics.mean(e["error"] ** 2 for e in errors)) ** 0.5
 
         print(f"\n  Overall: MAE={mae:.1f}F  Bias={bias:+.1f}F  RMSE={rmse:.1f}F  (n={len(errors)})")
-        print(f"  (After {WARM_BIAS_F}F warm bias correction)")
+        print(f"  (After {bias_f}F bias correction)")
 
         # Breakdown by tier
         for tier_name in ("A", "B", "C"):
@@ -403,7 +404,7 @@ def analyze_historical_accuracy(days_back: int = 7):
                 if day0_idx is None:
                     continue
                 members = raw["members"][day0_idx]
-                corrected = [v - WARM_BIAS_F for v in members]
+                corrected = [v - bias_f for v in members]
                 model_prob = compute_exceedance_prob(corrected, threshold)
             except Exception:
                 continue

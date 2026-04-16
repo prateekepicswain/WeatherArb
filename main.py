@@ -14,9 +14,9 @@ import sys
 
 from simmer_sdk import SimmerClient
 
-from backtest import run_backtest_cycle, run_backtest_scan, score_predictions
+from backtest import log_forecast_snapshot, run_backtest_cycle, run_backtest_scan, score_predictions
 from config import CITY_COORDS, Config
-from noaa import estimate_probability, get_forecast
+from noaa import estimate_probability, get_ensemble_std, get_forecast
 from scanner import discover_weather_contracts, discover_clob_weather_contracts, import_and_discover
 from strategy import apply_depth_constraints, evaluate_contract, format_signal_table, rank_signals
 
@@ -80,6 +80,7 @@ def scan(config: Config, do_import: bool = False, use_clob: bool = False) -> lis
                 "threshold": c.threshold_f,
                 "city_coords": CITY_COORDS,
                 "market_type": c.market_type,
+                "bias_f": config.warm_bias_f,
             }
             if c.market_type in ("range", "exact"):
                 noaa_kwargs["threshold_hi"] = c.threshold_hi_f
@@ -88,7 +89,8 @@ def scan(config: Config, do_import: bool = False, use_clob: bool = False) -> lis
             logger.warning("NOAA lookup failed for %s: %s", c.market_id, e)
             continue
 
-        signal = evaluate_contract(c, noaa_prob, config)
+        ens_std = get_ensemble_std(c.city, c.date, CITY_COORDS)
+        signal = evaluate_contract(c, noaa_prob, config, ensemble_std=ens_std)
         if signal is not None:
             signals.append(signal)
 
@@ -221,6 +223,7 @@ def backtest(config: Config, use_clob: bool = False, do_import: bool = False) ->
                 "threshold": c.threshold_f,
                 "city_coords": CITY_COORDS,
                 "market_type": c.market_type,
+                "bias_f": config.warm_bias_f,
             }
             if c.market_type in ("range", "exact"):
                 noaa_kwargs["threshold_hi"] = c.threshold_hi_f
@@ -229,7 +232,17 @@ def backtest(config: Config, use_clob: bool = False, do_import: bool = False) ->
             logger.warning("NOAA lookup failed for %s: %s", c.market_id, e)
             continue
 
-        signal = evaluate_contract(c, noaa_prob, config)
+        # Log forecast snapshot for day-0 validation
+        forecasts = get_forecast(c.city, CITY_COORDS)
+        for day in forecasts:
+            if day["date"] == c.date:
+                log_forecast_snapshot(
+                    c.city, c.date, day["mean"], day["std"], len(day["members"]),
+                )
+                break
+
+        ens_std = get_ensemble_std(c.city, c.date, CITY_COORDS)
+        signal = evaluate_contract(c, noaa_prob, config, ensemble_std=ens_std)
         if signal is not None:
             all_signals.append(signal)
 

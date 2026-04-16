@@ -34,6 +34,7 @@ class Signal:
     suggested_amount: float # Kelly-sized position in dollars
     city_tier: str          # "A", "B", or "C"
     confidence: str         # "high", "medium", or "low"
+    ensemble_std: float | None = None      # ensemble standard deviation (°F)
     # Depth-aware fields (populated after orderbook analysis)
     max_fillable: float | None = None       # max USD fillable from book depth
     effective_price: float | None = None    # VWAP fill price for suggested_amount
@@ -48,8 +49,14 @@ class Signal:
 _CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 
-def _classify_confidence(edge: float, city_tier: str) -> str:
-    """Assign confidence based on edge magnitude and city forecast reliability."""
+def _classify_confidence(
+    edge: float,
+    city_tier: str,
+    ensemble_std: float | None = None,
+) -> str:
+    """Assign confidence based on edge magnitude, tier, and ensemble agreement."""
+    if ensemble_std is not None and ensemble_std > 5.0:
+        return "low"  # too uncertain regardless of edge
     if edge >= 0.25 and city_tier in ("A", "B"):
         return "high"
     if edge >= 0.15:
@@ -66,6 +73,7 @@ def evaluate_contract(
     contract: WeatherContract,
     noaa_prob: float,
     config: Config,
+    ensemble_std: float | None = None,
 ) -> Signal | None:
     """Evaluate a single contract against the NOAA probability estimate.
 
@@ -97,6 +105,10 @@ def evaluate_contract(
         p_win = 1.0 - noaa_prob
         market_price = contract.no_price
 
+    # ---- Minimum price filter (skip extreme prices) ----
+    if market_price < config.min_market_price:
+        return None
+
     # ---- Minimum edge filter ----
     if edge < config.min_edge:
         return None
@@ -117,13 +129,20 @@ def evaluate_contract(
     max_amount = config.max_position_fraction * config.bankroll
     suggested_amount = min(suggested_amount, max_amount)
 
+    # ---- Ensemble spread discount ----
+    # Reduce position when ensemble members disagree (high std = uncertain)
+    if ensemble_std is not None and ensemble_std > 0:
+        # agreement: 1.0 when std < 2F (tight), decays toward 0.3 for std > 6F
+        agreement = max(0.3, min(1.0, 1.0 - (ensemble_std - 2.0) / 6.0))
+        suggested_amount *= agreement
+
     # Don't emit a signal for zero-size positions
     if suggested_amount <= 0:
         return None
 
     # ---- Confidence ----
     city_tier = CITY_TIERS.get(contract.city, "C")
-    confidence = _classify_confidence(edge, city_tier)
+    confidence = _classify_confidence(edge, city_tier, ensemble_std)
 
     return Signal(
         contract=contract,
@@ -135,6 +154,7 @@ def evaluate_contract(
         suggested_amount=round(suggested_amount, 2),
         city_tier=city_tier,
         confidence=confidence,
+        ensemble_std=round(ensemble_std, 2) if ensemble_std is not None else None,
     )
 
 
