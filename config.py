@@ -27,6 +27,7 @@ CITY_COORDS: dict[str, tuple[float, float]] = {
     "Houston":       (29.7604, -95.3698),
     "San Francisco": (37.7749, -122.4194),
     "Boston":        (42.3601, -71.0589),
+    "Austin":        (30.2672, -97.7431),
     # International cities
     "Auckland":      (-36.8485, 174.7633),
     "Beijing":       (39.9042, 116.4074),
@@ -72,6 +73,7 @@ CITY_TIERS: dict[str, str] = {
     "Houston":       "A",
     "San Francisco": "A",
     "Boston":        "A",
+    "Austin":        "C",
     # International cities
     "Auckland":      "A",
     "Beijing":       "C",
