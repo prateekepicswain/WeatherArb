@@ -185,6 +185,76 @@ def trade(config: Config, do_import: bool = False, use_clob: bool = False,
             logger.exception("  -> Trade exception for %s", signal.contract.market_id)
 
 
+def backtest(config: Config, use_clob: bool = False, do_import: bool = False) -> None:
+    """Full backtest cycle: scan for signals, log predictions + paper trades, resolve + score."""
+    logger.info("=== BACKTEST CYCLE ===")
+
+    # Phase 1: Scan and collect signals (reuse scan logic but capture pre-depth signals too)
+    if use_clob:
+        logger.info("Discovering weather contracts via CLOB API...")
+        contracts = discover_clob_weather_contracts()
+    else:
+        client = build_client(config)
+        logger.info("Discovering weather contracts via simmer (import=%s)...", do_import)
+        if do_import:
+            contracts = import_and_discover(client, min_volume=config.min_volume)
+        else:
+            contracts = discover_weather_contracts(client, min_volume=config.min_volume)
+
+    if not contracts:
+        logger.info("No weather contracts found.")
+        run_backtest_cycle(resolve=True, score=True)
+        return
+
+    logger.info("Found %d weather contracts.", len(contracts))
+
+    # Evaluate each contract against NOAA
+    all_signals = []
+    for c in contracts:
+        if c.city not in CITY_COORDS:
+            continue
+
+        try:
+            noaa_kwargs: dict = {
+                "city": c.city,
+                "date": c.date,
+                "threshold": c.threshold_f,
+                "city_coords": CITY_COORDS,
+                "market_type": c.market_type,
+            }
+            if c.market_type in ("range", "exact"):
+                noaa_kwargs["threshold_hi"] = c.threshold_hi_f
+            noaa_prob = estimate_probability(**noaa_kwargs)
+        except ValueError as e:
+            logger.warning("NOAA lookup failed for %s: %s", c.market_id, e)
+            continue
+
+        signal = evaluate_contract(c, noaa_prob, config)
+        if signal is not None:
+            all_signals.append(signal)
+
+    # Apply depth constraints
+    ranked = []
+    for signal in all_signals:
+        result = apply_depth_constraints(signal)
+        if result is not None:
+            ranked.append(result)
+
+    ranked = rank_signals(ranked)
+
+    # Display
+    if ranked:
+        print("\n--- Fillable signals (backtest logging) ---")
+        print(format_signal_table(ranked))
+    print(f"\n{len(ranked)} tradeable / {len(all_signals)} total signal(s) from {len(contracts)} contracts.\n")
+
+    # Phase 2: Log predictions + paper trades
+    run_backtest_scan(all_signals, ranked)
+
+    # Phase 3: Resolve + score
+    run_backtest_cycle(resolve=True, score=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="WeatherArb — weather contract arbitrage")
     parser.add_argument("--trade", action="store_true", help="Execute trades on signals")
@@ -194,6 +264,12 @@ def main() -> None:
                         help="Discover markets directly from Polymarket CLOB API (includes intl)")
     parser.add_argument("--confirm-live", action="store_true",
                         help="Required safety flag when MODE=live to confirm real trading")
+    parser.add_argument("--backtest", action="store_true",
+                        help="Full backtest cycle: scan + log predictions/trades + resolve + score")
+    parser.add_argument("--resolve", action="store_true",
+                        help="Resolve past outcomes only (fetch actuals from Open-Meteo Archive)")
+    parser.add_argument("--score", action="store_true",
+                        help="Score existing predictions/trades against resolved outcomes")
     args = parser.parse_args()
 
     try:
@@ -205,6 +281,21 @@ def main() -> None:
     logger.info("WeatherArb starting — mode=%s venue=%s bankroll=$%.0f",
                 config.mode, config.venue, config.bankroll)
 
+    # --- Standalone resolve/score (no scan needed) ---
+    if args.resolve and not args.backtest:
+        run_backtest_cycle(resolve=True, score=False)
+        return
+
+    if args.score and not args.backtest:
+        run_backtest_cycle(resolve=False, score=True)
+        return
+
+    # --- Backtest: scan + log + resolve + score ---
+    if args.backtest:
+        backtest(config, use_clob=args.clob, do_import=args.do_import)
+        return
+
+    # --- Normal scan or trade ---
     if args.trade:
         trade(config, do_import=args.do_import, use_clob=args.clob,
               confirmed_live=args.confirm_live)

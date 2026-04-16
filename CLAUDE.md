@@ -4,9 +4,10 @@ Weather arbitrage bot. Compares NOAA ensemble forecasts against Polymarket weath
 
 ## Status (2026-04-16)
 
-Pipeline working end-to-end. 25 of 29 signals fillable with tight slippage (0-3 cents). EV estimate $40-99/day at $500 bankroll — **unvalidated until forward backtest completes**.
+Pipeline working end-to-end. Backtest CLI wired up and first forward test cycle logged.
+First run: 19 signals from 69 contracts, edges 15-71 cents. State logging active.
 
-**Next step:** Wire backtest CLI flags (`--backtest`, `--resolve`, `--score`) into main.py, then run daily for 7+ days.
+**Next step:** Run `python main.py --backtest --clob` daily for 7+ days. After 2+ days, run `--resolve` and `--score` to check actuals.
 
 ---
 
@@ -97,4 +98,4 @@ Env vars from `.env` (gitignored). Template: `.env.template`.
 - GFS warm bias 2F applied globally — may be inaccurate for tropical/Asian cities
 - Resolution source mismatch: NOAA grid points vs Wunderground weather stations (unquantified)
 - No test suite yet
-- `--backtest`/`--resolve`/`--score` CLI flags not yet wired into main.py
+- `--backtest`/`--resolve`/`--score` CLI flags wired and working (2026-04-16)
