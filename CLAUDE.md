@@ -4,10 +4,11 @@ Weather arbitrage bot. Compares NOAA ensemble forecasts against Polymarket weath
 
 ## Status (2026-04-16)
 
-Pipeline working end-to-end. Backtest CLI wired up and first forward test cycle logged.
-First run: 19 signals from 69 contracts, edges 15-71 cents. State logging active.
+Model calibration v2 deployed. Six fixes: removed destructive 2F bias, Gaussian smoothing for range/exact,
+min price floor ($0.08), ensemble spread discount, forecast snapshot logging, Brier scoring bug fix.
+First backtest Brier was 0.40 (worse than random). Post-fix signals are all >= $0.08, fewer but higher quality.
 
-**Next step:** Run `python main.py --backtest --clob` daily for 7+ days. After 2+ days, run `--resolve` and `--score` to check actuals.
+**Next step:** Accumulate 3-5 days of data with v2 model, resolve + score to validate improvement. Cron running at 10AM/6PM.
 
 ---
 
@@ -16,7 +17,7 @@ First run: 19 signals from 69 contracts, edges 15-71 cents. State logging active
 ```
 main.py        — CLI: --clob / --import / --trade / --confirm-live / --backtest / --resolve / --score
 config.py      — Config from env, 34 city coords (12 US + 22 intl), A/B/C tier classification
-noaa.py        — Open-Meteo GFS ensemble (31 members), exceedance/range/exact probability, 2F warm bias
+noaa.py        — Open-Meteo GFS ensemble (31 members), exceedance/range/exact probability, configurable bias
 scanner.py     — Dual discovery: simmer-sdk OR direct CLOB API, regex parsing, 57 city aliases, token IDs
 strategy.py    — Edge detection, Kelly sizing (via simmer_sdk.sizing), depth-aware capping
 depth.py       — CLOB orderbook depth, 75% vol constraint, 50% slippage guard, 30s cache
@@ -27,7 +28,9 @@ state/         — JSONL logs: forecast_snapshots, predictions, paper_trades, ou
 ## NOAA Pipeline
 - **Source:** Open-Meteo GFS ensemble — 31 members, free, no key
 - **Probability modes:** exceedance P(T>=X), range P(X<=T<Y), exact P(X-0.5<=T<X+0.5)
-- **Warm bias:** 2F subtracted before comparison
+- **Bias correction:** Configurable via `WARM_BIAS_F` env var (default 0.0, was 2.0 — found to be destructive)
+- **Range/exact smoothing:** Gaussian CDF integration (replaces discrete 1/31 counting)
+- **Ensemble spread discount:** Positions scaled down when ensemble std > 2F (agreement factor 0.3-1.0)
 - **Horizon:** Day 1-2 reliable (MAE ~3.6F). Day 3+ unreliable. Capped by `MAX_FORECAST_DAYS`.
 - **Caching:** 5 min per city. Ensemble cached in-memory by (lat, lon).
 
@@ -82,6 +85,8 @@ Env vars from `.env` (gitignored). Template: `.env.template`.
 | `MAX_FORECAST_DAYS` | 2 | day 1-2 only |
 | `DAILY_LOSS_LIMIT` | 0.15 | **not yet enforced** |
 | `BANKROLL` | 500 | |
+| `WARM_BIAS_F` | 0.0 | ensemble bias correction (°F subtracted) |
+| `MIN_MARKET_PRICE` | 0.08 | skip contracts priced below this |
 
 ## Security
 - Secrets redacted in `Config.__repr__`; numeric bounds validated in `__post_init__`
@@ -94,8 +99,8 @@ Env vars from `.env` (gitignored). Template: `.env.template`.
 ## Known Issues
 - `daily_loss_limit` config exists but not enforced (no state tracking)
 - Gamma API doesn't index weather markets — use `--clob` path instead
-- GFS ensemble: 31 members -> noisy for narrow ranges (exact/range markets)
-- GFS warm bias 2F applied globally — may be inaccurate for tropical/Asian cities
+- GFS ensemble: 31 members -> now Gaussian-smoothed for range/exact (was noisy with discrete counting)
+- GFS bias: default 0.0 now (was 2F, found destructive). Per-city corrections TBD after more data
 - Resolution source mismatch: NOAA grid points vs Wunderground weather stations (unquantified)
 - No test suite yet
 - `--backtest`/`--resolve`/`--score` CLI flags wired and working (2026-04-16)
