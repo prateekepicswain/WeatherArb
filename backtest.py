@@ -34,6 +34,7 @@ PAPER_TRADES = STATE_DIR / "paper_trades.jsonl"
 OUTCOMES = STATE_DIR / "outcomes.jsonl"
 
 ARCHIVE_API = "https://archive-api.open-meteo.com/v1/archive"
+CLOB_MARKET_URL = "https://clob.polymarket.com/markets"
 
 
 # ---------------------------------------------------------------------------
@@ -78,8 +79,13 @@ def log_forecast_snapshot(
     ensemble_mean: float,
     ensemble_std: float,
     member_count: int,
+    source: str = "ensemble",
 ) -> None:
-    """Log the ensemble forecast state for a city/date pair."""
+    """Log the forecast state for a city/date pair.
+
+    Args:
+        source: "ensemble" for Open-Meteo ensemble, "mos" for IEM MOS.
+    """
     _append_jsonl(FORECAST_SNAPSHOTS, {
         "ts": _ts(),
         "city": city,
@@ -88,6 +94,7 @@ def log_forecast_snapshot(
         "ensemble_std": round(ensemble_std, 1),
         "member_count": member_count,
         "unit": "fahrenheit",
+        "source": source,
     })
 
 
@@ -139,6 +146,7 @@ def log_paper_trade(signal) -> None:
         "depth_available": round(signal.depth_available, 2) if signal.depth_available else None,
         "confidence": signal.confidence,
         "market_id": c.market_id,
+        "model_version": "v3",
     })
 
 
@@ -210,53 +218,106 @@ def _check_outcome(
     return yes_won if side == "yes" else not yes_won
 
 
-def resolve_outcomes(days_back: int = 5) -> int:
-    """Fetch actual temperatures for recent dates and log outcomes.
+def fetch_polymarket_resolution(condition_id: str) -> dict | None:
+    """Query Polymarket CLOB API for a market's resolution status.
 
-    Only resolves (city, date) pairs that appear in predictions.jsonl
-    and haven't already been resolved.  Returns count of new resolutions.
+    Returns dict with 'resolved', 'winner' ('Yes'/'No'), 'closed', or None on error.
+    This is the ground truth — Polymarket resolves using Weather Underground
+    airport station data, not Open-Meteo grid data.
     """
+    try:
+        resp = httpx.get(
+            f"{CLOB_MARKET_URL}/{condition_id}",
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        logger.debug("Polymarket resolution query failed for %s: %s", condition_id[:20], exc)
+        return None
+
+    closed = data.get("closed", False)
+    tokens = data.get("tokens", [])
+    winning_token = next((t for t in tokens if t.get("winner")), None)
+
+    return {
+        "resolved": closed and winning_token is not None,
+        "closed": closed,
+        "winner": winning_token["outcome"] if winning_token else None,
+    }
+
+
+def resolve_outcomes(days_back: int = 5) -> int:
+    """Resolve trade outcomes by querying Polymarket for actual market resolutions.
+
+    For each unresolved market_id in paper_trades.jsonl, queries the Polymarket
+    CLOB API to check if the market has resolved and who won (YES or NO).
+    This is the authoritative source — Polymarket resolves using Weather
+    Underground airport station data.
+
+    Falls back to Open-Meteo Archive for forecast bias tracking (separate
+    from win/loss determination).
+
+    Returns count of new resolutions.
+    """
+    trades = _load_jsonl(PAPER_TRADES)
     predictions = _load_jsonl(PREDICTIONS)
-    if not predictions:
-        logger.info("No predictions to resolve.")
+    if not trades and not predictions:
+        logger.info("No trades or predictions to resolve.")
         return 0
 
-    # Unique (city, date) pairs from predictions
-    pred_keys: set[tuple[str, str]] = set()
-    for rec in predictions:
-        pred_keys.add((rec["city"], rec["target_date"]))
+    # Collect all unique market_ids from trades and predictions
+    all_records = trades + predictions
+    market_ids: dict[str, dict] = {}  # market_id -> first record with that id
+    for rec in all_records:
+        mid = rec.get("market_id", "")
+        if mid and mid not in market_ids:
+            market_ids[mid] = rec
 
     # Already resolved
-    existing: set[tuple[str, str]] = set()
-    for rec in _load_jsonl(OUTCOMES):
-        existing.add((rec["city"], rec["target_date"]))
+    existing_outcomes = _load_jsonl(OUTCOMES)
+    resolved_market_ids: set[str] = {rec["market_id"] for rec in existing_outcomes if "market_id" in rec}
 
     today = date.today()
     resolved = 0
 
-    for city, date_str in sorted(pred_keys):
-        if (city, date_str) in existing:
+    for market_id, rec in sorted(market_ids.items(), key=lambda x: (x[1].get("target_date", ""), x[1].get("city", ""))):
+        if market_id in resolved_market_ids:
             continue
 
-        target = date.fromisoformat(date_str)
+        target_date_str = rec.get("target_date", "")
+        try:
+            target = date.fromisoformat(target_date_str)
+        except ValueError:
+            continue
 
-        # Only try to resolve dates that have passed (with 1-day buffer for archive lag)
+        # Only try to resolve dates that have passed
         if target >= today:
             continue
 
-        actual = fetch_actual_temperature(city, target)
-        if actual is None:
+        # Query Polymarket for the actual resolution
+        result = fetch_polymarket_resolution(market_id)
+        if result is None or not result["resolved"]:
             continue
+
+        city = rec.get("city", "")
+        winner = result["winner"]  # "Yes" or "No"
+
+        # Also fetch actual temp from archive for forecast bias tracking (optional)
+        actual_temp = fetch_actual_temperature(city, target) if city in CITY_COORDS else None
 
         _append_jsonl(OUTCOMES, {
             "ts": _ts(),
             "city": city,
-            "target_date": date_str,
-            "actual_high_f": round(actual, 1),
-            "source": "open-meteo-archive",
+            "target_date": target_date_str,
+            "market_id": market_id,
+            "winner": winner,
+            "source": "polymarket",
+            "actual_high_f": round(actual_temp, 1) if actual_temp is not None else None,
         })
 
-        print(f"  RESOLVED: {city} {date_str} = {actual:.1f}F")
+        temp_str = f" (actual={actual_temp:.1f}F)" if actual_temp else ""
+        print(f"  RESOLVED: {city} {target_date_str} {market_id[:16]}... -> {winner} won{temp_str}")
         resolved += 1
 
     return resolved
@@ -267,20 +328,49 @@ def resolve_outcomes(days_back: int = 5) -> int:
 # ---------------------------------------------------------------------------
 
 
+TAKER_FEE = 0.02  # Polymarket taker fee (2%)
+
+
+def _check_trade_won(trade: dict, outcomes_by_market: dict[str, dict]) -> bool | None:
+    """Check if a trade won using Polymarket's actual resolution.
+
+    Returns True (won), False (lost), or None (not yet resolved).
+    """
+    market_id = trade.get("market_id", "")
+    outcome = outcomes_by_market.get(market_id)
+    if not outcome or "winner" not in outcome:
+        return None
+
+    winner = outcome["winner"]  # "Yes" or "No"
+    our_side = trade["side"].capitalize()  # "Yes" or "No"
+    return our_side == winner
+
+
 def score_predictions() -> dict | None:
-    """Score paper trades and predictions against outcomes.
+    """Score paper trades and predictions against Polymarket's actual resolutions.
+
+    Uses the authoritative Polymarket resolution (YES won or NO won) rather
+    than re-deriving outcomes from temperature data. This ensures our P&L
+    matches what would actually happen on Polymarket.
 
     Returns a metrics dict, or None if insufficient data.
     Prints a formatted report to stdout.
     """
+    outcomes = _load_jsonl(OUTCOMES)
+
+    # Index outcomes by market_id (new format) and by (city, date) for backwards compat
+    outcomes_by_market: dict[str, dict] = {}
     outcomes_by_key: dict[tuple[str, str], dict] = {}
-    for rec in _load_jsonl(OUTCOMES):
+    for rec in outcomes:
+        if "market_id" in rec:
+            outcomes_by_market[rec["market_id"]] = rec
         outcomes_by_key[(rec["city"], rec["target_date"])] = rec
 
     trades = _load_jsonl(PAPER_TRADES)
     predictions = _load_jsonl(PREDICTIONS)
+    snapshots = _load_jsonl(FORECAST_SNAPSHOTS)
 
-    if not outcomes_by_key:
+    if not outcomes_by_market and not outcomes_by_key:
         print("\n  No outcomes resolved yet. Run again after target dates have passed.")
         return None
 
@@ -289,40 +379,62 @@ def score_predictions() -> dict | None:
     losses = 0
     total_pnl = 0.0
     brier_scores: list[float] = []
+    trade_pnls: list[float] = []
+    # Per-category tracking
+    cat_stats: dict[str, dict] = {}
+
+    def _update_cat(cat_key: str, won: bool, pnl: float) -> None:
+        if cat_key not in cat_stats:
+            cat_stats[cat_key] = {"wins": 0, "losses": 0, "pnl": 0.0}
+        cat_stats[cat_key]["pnl"] += pnl
+        if won:
+            cat_stats[cat_key]["wins"] += 1
+        else:
+            cat_stats[cat_key]["losses"] += 1
 
     for trade in trades:
-        key = (trade["city"], trade["target_date"])
-        outcome = outcomes_by_key.get(key)
-        if not outcome:
-            continue
-
-        actual_f = outcome["actual_high_f"]
         fill_price = trade.get("effective_price", trade["market_price"])
         position_usd = trade["position_usd"]
 
         if fill_price <= 0:
             continue
 
-        won = _check_outcome(
-            actual_f,
-            trade["market_type"],
-            trade["threshold_f"],
-            trade["threshold_hi_f"],
-            trade["side"],
-        )
+        # Use Polymarket resolution (ground truth)
+        won = _check_trade_won(trade, outcomes_by_market)
+
+        # Fallback to old _check_outcome for legacy outcomes without market_id
+        if won is None:
+            key = (trade["city"], trade["target_date"])
+            outcome = outcomes_by_key.get(key)
+            if outcome and "actual_high_f" in outcome and outcome["actual_high_f"] is not None:
+                won = _check_outcome(
+                    outcome["actual_high_f"],
+                    trade["market_type"],
+                    trade["threshold_f"],
+                    trade["threshold_hi_f"],
+                    trade["side"],
+                )
+
+        if won is None:
+            continue
 
         shares = position_usd / fill_price
+        fee = position_usd * TAKER_FEE
         if won:
-            pnl = shares * (1.0 - fill_price)
+            pnl = shares * (1.0 - fill_price) - fee
             wins += 1
         else:
-            pnl = -position_usd
+            pnl = -position_usd - fee
             losses += 1
 
         total_pnl += pnl
+        trade_pnls.append(pnl)
+
+        # Track by category
+        _update_cat(f"side:{trade['side']}", won, pnl)
+        _update_cat(f"type:{trade['market_type']}", won, pnl)
 
         actual_val = 1.0 if won else 0.0
-        # Use P(our side wins) for Brier: model_prob for YES, 1-model_prob for NO
         p_win = trade["model_prob"] if trade["side"] == "yes" else 1.0 - trade["model_prob"]
         brier_scores.append((p_win - actual_val) ** 2)
 
@@ -330,28 +442,50 @@ def score_predictions() -> dict | None:
 
     # --- Score all predictions (model-level Brier) ---
     all_brier: list[float] = []
+    market_brier: list[float] = []
     for pred in predictions:
-        key = (pred["city"], pred["target_date"])
-        outcome = outcomes_by_key.get(key)
-        if not outcome:
-            continue
+        market_id = pred.get("market_id", "")
+        outcome = outcomes_by_market.get(market_id)
 
-        actual_f = outcome["actual_high_f"]
-        won = _check_outcome(
-            actual_f,
-            pred["market_type"],
-            pred["threshold_f"],
-            pred["threshold_hi_f"],
-            pred["side"],
-        )
+        if outcome and "winner" in outcome:
+            winner = outcome["winner"]  # "Yes" or "No"
+            our_side = pred["side"].capitalize()
+            won = our_side == winner
+        else:
+            # Fallback to old method for legacy outcomes
+            key = (pred["city"], pred["target_date"])
+            outcome = outcomes_by_key.get(key)
+            if not outcome or "actual_high_f" not in outcome or outcome["actual_high_f"] is None:
+                continue
+            won = _check_outcome(
+                outcome["actual_high_f"],
+                pred["market_type"],
+                pred["threshold_f"],
+                pred["threshold_hi_f"],
+                pred["side"],
+            )
 
         actual_val = 1.0 if won else 0.0
         p_win = pred["model_prob"] if pred["side"] == "yes" else 1.0 - pred["model_prob"]
         all_brier.append((p_win - actual_val) ** 2)
 
+        # Market Brier: how well does the market price predict outcomes?
+        mkt_p = pred["market_price"] if pred["side"] == "yes" else 1.0 - pred["market_price"]
+        market_brier.append((mkt_p - actual_val) ** 2)
+
+    # --- Unique city-date count (effective independent N) ---
+    unique_city_dates: set[tuple[str, str]] = set()
+    for trade in trades:
+        market_id = trade.get("market_id", "")
+        if market_id in outcomes_by_market:
+            unique_city_dates.add((trade["city"], trade["target_date"]))
+        elif (trade["city"], trade["target_date"]) in outcomes_by_key:
+            unique_city_dates.add((trade["city"], trade["target_date"]))
+
     # --- Build result ---
     trade_brier = sum(brier_scores) / len(brier_scores) if brier_scores else None
-    model_brier = sum(all_brier) / len(all_brier) if all_brier else None
+    model_brier_val = sum(all_brier) / len(all_brier) if all_brier else None
+    market_brier_val = sum(market_brier) / len(market_brier) if market_brier else None
 
     result = {
         "trades_resolved": total_trades,
@@ -361,51 +495,114 @@ def score_predictions() -> dict | None:
         "total_pnl": round(total_pnl, 2),
         "avg_pnl_per_trade": round(total_pnl / total_trades, 2) if total_trades > 0 else 0.0,
         "trade_brier": round(trade_brier, 4) if trade_brier is not None else None,
-        "model_brier": round(model_brier, 4) if model_brier is not None else None,
+        "model_brier": round(model_brier_val, 4) if model_brier_val is not None else None,
+        "market_brier": round(market_brier_val, 4) if market_brier_val is not None else None,
         "predictions_scored": len(all_brier),
-        "outcomes_available": len(outcomes_by_key),
+        "outcomes_available": len(outcomes_by_market) or len(outcomes_by_key),
+        "unique_city_dates": len(unique_city_dates),
+        "resolution_source": "polymarket",
     }
 
     # --- Print report ---
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     print(f"\n{'='*60}")
     print(f"  SCORE REPORT  [{ts}]")
+    print(f"  Resolution source: Polymarket (ground truth)")
     print(f"{'='*60}")
-    print(f"  Outcomes resolved:   {len(outcomes_by_key)}")
+    print(f"  Outcomes resolved:   {result['outcomes_available']}")
     print(f"  Predictions scored:  {len(all_brier)}")
+    print(f"  Independent obs:     {len(unique_city_dates)} unique city-dates")
 
     if total_trades > 0:
-        print(f"\n  --- Paper Trades ---")
+        print(f"\n  --- Paper Trades (fees={TAKER_FEE:.0%} included) ---")
         print(f"  Resolved:  {total_trades} ({wins}W / {losses}L)")
         print(f"  Win rate:  {result['win_rate']:.0%}")
         print(f"  P&L:       ${total_pnl:+.2f}")
         print(f"  Avg P&L:   ${result['avg_pnl_per_trade']:+.2f} per trade")
+
+        # Robustness: P&L excluding best trade
+        if len(trade_pnls) >= 2:
+            without_best = sorted(trade_pnls)[:-1]
+            pnl_excl = sum(without_best)
+            print(f"  P&L excl best trade: ${pnl_excl:+.2f}")
+
+        # Consistency
+        if len(trade_pnls) >= 5:
+            avg_pnl = sum(trade_pnls) / len(trade_pnls)
+            std_pnl = (sum((p - avg_pnl) ** 2 for p in trade_pnls) / len(trade_pnls)) ** 0.5
+            consistency = avg_pnl / std_pnl if std_pnl > 0 else 0
+            print(f"  P&L per trade: ${avg_pnl:+.2f} +/- ${std_pnl:.2f}  (ratio={consistency:.2f})")
     else:
         print(f"\n  No paper trades resolved yet.")
 
     if trade_brier is not None:
         print(f"\n  --- Brier Scores (lower = better, random = 0.25) ---")
         print(f"  Trade Brier:  {trade_brier:.4f}")
-    if model_brier is not None:
-        print(f"  Model Brier:  {model_brier:.4f}  ({len(all_brier)} predictions)")
+    if model_brier_val is not None:
+        print(f"  Model Brier:  {model_brier_val:.4f}  ({len(all_brier)} predictions)")
+    if market_brier_val is not None:
+        print(f"  Market Brier: {market_brier_val:.4f}")
+        if model_brier_val is not None:
+            delta = market_brier_val - model_brier_val
+            better = "MODEL wins" if delta > 0 else "MARKET wins"
+            print(f"  Alpha test:   {better} (delta={delta:+.4f})")
+
+    # --- Per-category breakdown ---
+    if cat_stats:
+        print(f"\n  --- Breakdown ---")
+        for cat_key in sorted(cat_stats):
+            s = cat_stats[cat_key]
+            total = s["wins"] + s["losses"]
+            wr = s["wins"] / total * 100 if total else 0
+            print(f"    {cat_key:20s}  {s['wins']}W/{s['losses']}L ({wr:.0f}%)  P&L=${s['pnl']:+.2f}")
+
+    # --- Per-city forecast bias (uses Open-Meteo actual for comparison, if available) ---
+    snap_by_key: dict[tuple[str, str], dict] = {}
+    for snap in snapshots:
+        snap_by_key[(snap["city"], snap["target_date"])] = snap
+
+    city_errors: dict[str, list[float]] = {}
+    for key, outcome in outcomes_by_key.items():
+        if outcome.get("actual_high_f") is None:
+            continue
+        snap = snap_by_key.get(key)
+        if snap:
+            error = snap["ensemble_mean"] - outcome["actual_high_f"]
+            city_errors.setdefault(key[0], []).append(error)
+
+    if city_errors:
+        print(f"\n  --- Forecast Bias by City (vs Open-Meteo archive, for calibration) ---")
+        for city in sorted(city_errors):
+            errors = city_errors[city]
+            mean_err = sum(errors) / len(errors)
+            mae = sum(abs(e) for e in errors) / len(errors)
+            print(f"    {city:15s}  bias={mean_err:+.1f}F  MAE={mae:.1f}F  (n={len(errors)})")
 
     # --- Calibration bins ---
     if len(all_brier) >= 10:
         print(f"\n  --- Calibration (predicted vs actual) ---")
         bins: dict[int, list[float]] = {}
         for pred in predictions:
-            key = (pred["city"], pred["target_date"])
-            outcome = outcomes_by_key.get(key)
-            if not outcome:
-                continue
-            actual_f = outcome["actual_high_f"]
-            won = _check_outcome(
-                actual_f,
-                pred["market_type"],
-                pred["threshold_f"],
-                pred["threshold_hi_f"],
-                pred["side"],
-            )
+            market_id = pred.get("market_id", "")
+            outcome = outcomes_by_market.get(market_id)
+
+            if outcome and "winner" in outcome:
+                winner = outcome["winner"]
+                our_side = pred["side"].capitalize()
+                won = our_side == winner
+            else:
+                key = (pred["city"], pred["target_date"])
+                outcome_legacy = outcomes_by_key.get(key)
+                if not outcome_legacy or "actual_high_f" not in outcome_legacy or outcome_legacy["actual_high_f"] is None:
+                    continue
+                won = _check_outcome(
+                    outcome_legacy["actual_high_f"],
+                    pred["market_type"],
+                    pred["threshold_f"],
+                    pred["threshold_hi_f"],
+                    pred["side"],
+                )
+
             actual_val = 1.0 if won else 0.0
             p_win = pred["model_prob"] if pred["side"] == "yes" else 1.0 - pred["model_prob"]
             bin_idx = min(9, int(p_win * 10))
@@ -430,14 +627,31 @@ def run_backtest_scan(signals: list, ranked: list) -> None:
     """Log predictions and paper trades from a completed scan.
 
     Called from main.py after scan() produces signals.
+    Deduplicates by (market_id, target_date) to prevent double-logging
+    when --backtest runs multiple times in one day.
 
     Args:
         signals: All signals (pre-depth-check) with noaa_prob set.
         ranked: Final fillable signals (post-depth-check, ranked).
     """
-    # Log all evaluated signals as predictions
+    # Load existing keys to deduplicate
+    existing_preds = _load_jsonl(PREDICTIONS)
+    existing_trades = _load_jsonl(PAPER_TRADES)
+    seen_pred_keys: set[tuple[str, str]] = {
+        (r["market_id"], r["target_date"]) for r in existing_preds
+    }
+    seen_trade_keys: set[tuple[str, str]] = {
+        (r["market_id"], r["target_date"]) for r in existing_trades
+    }
+
+    # Log all evaluated signals as predictions (deduplicated)
     logged_preds = 0
+    skipped_preds = 0
     for s in signals:
+        key = (s.contract.market_id, s.contract.date)
+        if key in seen_pred_keys:
+            skipped_preds += 1
+            continue
         log_prediction(
             city=s.contract.city,
             target_date=s.contract.date,
@@ -450,15 +664,25 @@ def run_backtest_scan(signals: list, ranked: list) -> None:
             side=s.side,
             market_id=s.contract.market_id,
         )
+        seen_pred_keys.add(key)
         logged_preds += 1
 
-    # Log fillable signals as paper trades
+    # Log fillable signals as paper trades (deduplicated)
     logged_trades = 0
+    skipped_trades = 0
     for s in ranked:
+        key = (s.contract.market_id, s.contract.date)
+        if key in seen_trade_keys:
+            skipped_trades += 1
+            continue
         log_paper_trade(s)
+        seen_trade_keys.add(key)
         logged_trades += 1
 
-    print(f"\n  Logged {logged_preds} predictions, {logged_trades} paper trades to state/")
+    skipped_msg = ""
+    if skipped_preds or skipped_trades:
+        skipped_msg = f" (skipped {skipped_preds} dup preds, {skipped_trades} dup trades)"
+    print(f"\n  Logged {logged_preds} predictions, {logged_trades} paper trades to state/{skipped_msg}")
 
 
 def run_backtest_cycle(resolve: bool = True, score: bool = True) -> None:

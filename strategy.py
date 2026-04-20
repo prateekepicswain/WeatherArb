@@ -93,8 +93,21 @@ def evaluate_contract(
     yes_edge = noaa_prob - contract.yes_price
     no_edge = (1.0 - noaa_prob) - contract.no_price
 
-    # Pick the side with the larger edge
-    if yes_edge >= no_edge:
+    # ---- Exact market gate: only allow NO side ----
+    # Exact bins (~1.8°F) are too narrow for model MAE (~2.9°F).
+    # YES on exact requires the temp to land in a tiny window — model can't
+    # reliably predict that. NO on exact (betting it WON'T be exactly X°F)
+    # is structurally sound.
+    if contract.market_type == "exact":
+        if no_edge >= config.min_edge:
+            side = "no"
+            edge = no_edge
+            p_win = 1.0 - noaa_prob
+            market_price = contract.no_price
+        else:
+            return None
+    # ---- Pick the side with the larger edge ----
+    elif yes_edge >= no_edge:
         side = "yes"
         edge = yes_edge
         p_win = noaa_prob
@@ -104,6 +117,19 @@ def evaluate_contract(
         edge = no_edge
         p_win = 1.0 - noaa_prob
         market_price = contract.no_price
+
+    # ---- YES-side edge premium ----
+    # YES trades have 10% historical win rate — require extra edge to take them.
+    YES_EDGE_PREMIUM = 0.10
+    if side == "yes" and edge < config.min_edge + YES_EDGE_PREMIUM:
+        # Try NO side as fallback
+        if no_edge >= config.min_edge:
+            side = "no"
+            edge = no_edge
+            p_win = 1.0 - noaa_prob
+            market_price = contract.no_price
+        else:
+            return None
 
     # ---- Minimum price filter (skip extreme prices) ----
     if market_price < config.min_market_price:
@@ -129,12 +155,16 @@ def evaluate_contract(
     max_amount = config.max_position_fraction * config.bankroll
     suggested_amount = min(suggested_amount, max_amount)
 
-    # ---- Ensemble spread discount ----
-    # Reduce position when ensemble members disagree (high std = uncertain)
-    if ensemble_std is not None and ensemble_std > 0:
-        # agreement: 1.0 when std < 2F (tight), decays toward 0.3 for std > 6F
-        agreement = max(0.3, min(1.0, 1.0 - (ensemble_std - 2.0) / 6.0))
-        suggested_amount *= agreement
+    # ---- Notional exposure cap ----
+    # Prevent penny-priced contracts from creating outsized notional exposure.
+    # E.g., $10 at $0.03/share = 333 shares = $333 notional payout.
+    MAX_NOTIONAL_RATIO = 5.0
+    if market_price > 0:
+        shares = suggested_amount / market_price
+        notional = shares * 1.0  # max payout per share
+        if notional > suggested_amount * MAX_NOTIONAL_RATIO:
+            suggested_amount = market_price * (suggested_amount * MAX_NOTIONAL_RATIO) / 1.0
+            suggested_amount = round(suggested_amount, 2)
 
     # Don't emit a signal for zero-size positions
     if suggested_amount <= 0:

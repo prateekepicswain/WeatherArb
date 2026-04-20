@@ -11,46 +11,92 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 
 # ---------------------------------------------------------------------------
-# City coordinates for NOAA forecast lookups (lat, lon)
+# Airport coordinates for forecast lookups (lat, lon)
+# Polymarket resolves weather markets using Weather Underground data at
+# specific airport stations (ICAO codes). We forecast at these same points
+# to eliminate city-center vs. airport measurement bias.
 # ---------------------------------------------------------------------------
 CITY_COORDS: dict[str, tuple[float, float]] = {
+    # US cities (airport coordinates)
+    "NYC":           (40.7772, -73.8726),   # KLGA
+    "Miami":         (25.7959, -80.2870),   # KMIA
+    "LA":            (33.9425, -118.4081),   # KLAX
+    "Chicago":       (41.9742, -87.9073),   # KORD
+    "Denver":        (39.8561, -104.6737),  # KDEN
+    "Atlanta":       (33.6407, -84.4277),   # KATL
+    "Dallas":        (32.8471, -96.8518),   # KDAL
+    "Phoenix":       (33.4373, -112.0078),  # KPHX
+    "Seattle":       (47.4502, -122.3088),  # KSEA
+    "Houston":       (29.6454, -95.2789),   # KHOU
+    "San Francisco": (37.6213, -122.3790),  # KSFO
+    "Boston":        (42.3656, -71.0096),   # KBOS
+    "Austin":        (30.1975, -97.6664),   # KAUS
+    # International cities (airport coordinates)
+    "Auckland":      (-37.0082, 174.7850),  # NZAA
+    "Beijing":       (40.0799, 116.6031),   # ZBAA
+    "Busan":         (35.1795, 128.9382),   # RKPK
+    "Chengdu":       (30.5785, 103.9471),   # ZUUU
+    "Chongqing":     (29.7192, 106.6417),   # ZUCK
+    "Guangzhou":     (23.3925, 113.2988),   # ZGGG
+    "Hong Kong":     (22.3080, 113.9185),   # VHHH
+    "Jakarta":       (-6.1256, 106.6558),   # WIHH
+    "Karachi":       (24.9065, 67.1609),    # OPKC
+    "Kuala Lumpur":  (2.7456, 101.7099),    # WMKK
+    "London":        (51.4700, -0.4543),    # EGLL
+    "Lucknow":       (26.7606, 80.8893),    # VILK
+    "Manila":        (14.5086, 121.0198),   # RPLL
+    "Paris":         (49.0097, 2.5479),     # LFPG
+    "Seoul":         (37.4602, 126.4407),   # RKSI
+    "Shanghai":      (31.1443, 121.8052),   # ZSPD
+    "Shenzhen":      (22.6393, 113.8107),   # ZGSZ
+    "Singapore":     (1.3502, 103.9940),    # WSSS
+    "Taipei":        (25.0697, 121.5525),   # RCSS
+    "Tokyo":         (35.5494, 139.7798),   # RJTT
+    "Toronto":       (43.6772, -79.6306),   # CYYZ
+    "Wuhan":         (30.7838, 114.2081),   # ZHHH
+}
+
+# ---------------------------------------------------------------------------
+# ICAO airport station codes (maps to Weather Underground resolution source)
+# ---------------------------------------------------------------------------
+CITY_ICAO: dict[str, str] = {
     # US cities
-    "NYC":           (40.7128, -74.0060),
-    "Miami":         (25.7617, -80.1918),
-    "LA":            (34.0522, -118.2437),
-    "Chicago":       (41.8781, -87.6298),
-    "Denver":        (39.7392, -104.9903),
-    "Atlanta":       (33.7490, -84.3880),
-    "Dallas":        (32.7767, -96.7970),
-    "Phoenix":       (33.4484, -112.0740),
-    "Seattle":       (47.6062, -122.3321),
-    "Houston":       (29.7604, -95.3698),
-    "San Francisco": (37.7749, -122.4194),
-    "Boston":        (42.3601, -71.0589),
-    "Austin":        (30.2672, -97.7431),
+    "NYC":           "KLGA",
+    "Miami":         "KMIA",
+    "LA":            "KLAX",
+    "Chicago":       "KORD",
+    "Denver":        "KDEN",
+    "Atlanta":       "KATL",
+    "Dallas":        "KDAL",
+    "Phoenix":       "KPHX",
+    "Seattle":       "KSEA",
+    "Houston":       "KHOU",
+    "San Francisco": "KSFO",
+    "Boston":        "KBOS",
+    "Austin":        "KAUS",
     # International cities
-    "Auckland":      (-36.8485, 174.7633),
-    "Beijing":       (39.9042, 116.4074),
-    "Busan":         (35.1796, 129.0756),
-    "Chengdu":       (30.5728, 104.0668),
-    "Chongqing":     (29.4316, 106.9123),
-    "Guangzhou":     (23.1291, 113.2644),
-    "Hong Kong":     (22.3193, 114.1694),
-    "Jakarta":       (-6.2088, 106.8456),
-    "Karachi":       (24.8607, 67.0011),
-    "Kuala Lumpur":  (3.1390, 101.6869),
-    "London":        (51.5074, -0.1278),
-    "Lucknow":       (26.8467, 80.9462),
-    "Manila":        (14.5995, 120.9842),
-    "Paris":         (48.8566, 2.3522),
-    "Seoul":         (37.5665, 126.9780),
-    "Shanghai":      (31.2304, 121.4737),
-    "Shenzhen":      (22.5431, 114.0579),
-    "Singapore":     (1.3521, 103.8198),
-    "Taipei":        (25.0330, 121.5654),
-    "Tokyo":         (35.6762, 139.6503),
-    "Toronto":       (43.6532, -79.3832),
-    "Wuhan":         (30.5928, 114.3055),
+    "Auckland":      "NZAA",
+    "Beijing":       "ZBAA",
+    "Busan":         "RKPK",
+    "Chengdu":       "ZUUU",
+    "Chongqing":     "ZUCK",
+    "Guangzhou":     "ZGGG",
+    "Hong Kong":     "VHHH",
+    "Jakarta":       "WIHH",
+    "Karachi":       "OPKC",
+    "Kuala Lumpur":  "WMKK",
+    "London":        "EGLL",
+    "Lucknow":       "VILK",
+    "Manila":        "RPLL",
+    "Paris":         "LFPG",
+    "Seoul":         "RKSI",
+    "Shanghai":      "ZSPD",
+    "Shenzhen":      "ZGSZ",
+    "Singapore":     "WSSS",
+    "Taipei":        "RCSS",
+    "Tokyo":         "RJTT",
+    "Toronto":       "CYYZ",
+    "Wuhan":         "ZHHH",
 }
 
 # ---------------------------------------------------------------------------
@@ -97,6 +143,32 @@ CITY_TIERS: dict[str, str] = {
     "Tokyo":         "A",
     "Toronto":       "B",
     "Wuhan":         "B",
+}
+
+
+# ---------------------------------------------------------------------------
+# Per-city forecast bias corrections (°F)
+#   Positive = model runs hot (subtract from forecast members)
+#   Negative = model runs cold (add to forecast members)
+#   Seeded from April 16-17 actuals, damped 50% from raw observed errors.
+#   Cities without data default to 0.0 at lookup time.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# MOS forecast configuration
+#   MOS_SIGMA_F: uncertainty (°F) for MOS point forecasts (calibrate via mos_backtest.py)
+#   INTL_SIGMA_FLOOR_F: minimum sigma for international (Open-Meteo ensemble) cities
+# ---------------------------------------------------------------------------
+MOS_SIGMA_F: float = 2.0
+INTL_SIGMA_FLOOR_F: float = 5.0
+
+CITY_BIAS_F: dict[str, float] = {
+    # US cities: no bias — MOS already includes statistical bias correction.
+    # International cities only (Open-Meteo ensemble still needs bias correction):
+    "Paris":         -0.7,
+    "Seoul":         -1.3,
+    "Toronto":       -0.3,
+    "Hong Kong":      1.6,
+    "Karachi":        2.4,
 }
 
 

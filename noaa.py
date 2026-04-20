@@ -1,18 +1,122 @@
-"""Fetch NOAA ensemble forecasts from Open-Meteo and compute exceedance probabilities.
+"""Fetch weather forecasts and compute temperature probabilities.
 
-Uses the GFS Ensemble API (31 members: control + member01-member30) to estimate
-the probability that a city's max temperature will exceed a given threshold.
+Supports two forecast sources:
+  - IEM MOS (GFS Model Output Statistics) for US cities (K-prefix ICAO)
+    Point forecast calibrated to airport station — matches Polymarket's WU source.
+  - Open-Meteo GFS Ensemble (31 members) for international cities
+    Grid-interpolated forecast with Gaussian smoothing.
 """
 
 from __future__ import annotations
 
+import logging
 import statistics
 import time
-from functools import lru_cache
+from datetime import datetime, timedelta, timezone
+from math import erf, sqrt
 
 import httpx
 
+from config import CITY_ICAO, INTL_SIGMA_FLOOR_F, MOS_SIGMA_F
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Gaussian probability helpers
+# ---------------------------------------------------------------------------
+
 OPEN_METEO_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+
+
+def _norm_cdf(x: float, mu: float, sigma: float) -> float:
+    """Standard normal CDF evaluated at x with given mean and sigma."""
+    return 0.5 * (1 + erf((x - mu) / (sigma * sqrt(2))))
+
+
+def prob_exceedance_gaussian(mu: float, sigma: float, threshold: float) -> float:
+    """P(temp >= threshold) under Gaussian(mu, sigma)."""
+    return 1.0 - _norm_cdf(threshold, mu, sigma)
+
+
+def prob_range_gaussian(mu: float, sigma: float, lo: float, hi: float) -> float:
+    """P(lo <= temp < hi) under Gaussian(mu, sigma)."""
+    return _norm_cdf(hi, mu, sigma) - _norm_cdf(lo, mu, sigma)
+
+
+# ---------------------------------------------------------------------------
+# IEM MOS forecast fetcher
+# ---------------------------------------------------------------------------
+
+IEM_MOS_URL = "https://mesonet.agron.iastate.edu/api/1/mos.json"
+
+# In-memory cache: icao -> (timestamp, result)
+_mos_cache: dict[str, tuple[float, dict[str, float]]] = {}
+_MOS_CACHE_TTL = 300  # 5 minutes
+
+
+def fetch_mos_forecast(icao: str, runtime: str | None = None) -> dict[str, float]:
+    """Fetch MOS daily high forecast for a US station.
+
+    Args:
+        icao:    ICAO station code (e.g. "KLGA").
+        runtime: Optional ISO timestamp for historical run
+                 (e.g. "2026-04-18T12:00:00Z"). Omit for latest.
+
+    Returns:
+        Dict mapping target date strings to forecast high temps in °F.
+        E.g. {"2026-04-20": 51.0, "2026-04-21": 53.0}
+    """
+    cache_key = f"{icao}:{runtime or 'latest'}"
+    now = time.monotonic()
+    if cache_key in _mos_cache:
+        cached_time, cached_result = _mos_cache[cache_key]
+        if now - cached_time < _MOS_CACHE_TTL:
+            return cached_result
+
+    params: dict[str, str] = {"station": icao, "model": "GFS"}
+    if runtime:
+        params["runtime"] = runtime
+
+    resp = httpx.get(IEM_MOS_URL, params=params, timeout=10.0)
+    if resp.status_code != 200:
+        raise RuntimeError(
+            f"IEM MOS API returned {resp.status_code}: {resp.text[:200]}"
+        )
+
+    data = resp.json()
+    rows = data.get("data", [])
+
+    result: dict[str, float] = {}
+    for row in rows:
+        n_x = row.get("n_x")
+        if n_x is None:
+            continue
+
+        ftime_utc = row.get("ftime_utc", "")
+        if not ftime_utc:
+            continue
+
+        # Parse ftime_utc — MOS n_x at 00Z = daily MAX for the previous calendar day
+        # n_x at 12Z = overnight MIN (we skip these — lower values)
+        try:
+            ft = datetime.fromisoformat(ftime_utc.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+
+        if ft.hour == 0:
+            # 00Z: this is the daily HIGH for the previous calendar day
+            target_date = (ft - timedelta(days=1)).strftime("%Y-%m-%d")
+            result[target_date] = float(n_x)
+        # Skip 12Z entries (overnight lows)
+
+    _mos_cache[cache_key] = (now, result)
+    logger.info("MOS %s: fetched %d daily highs %s", icao, len(result), list(result.keys()))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Open-Meteo ensemble (international cities)
+# ---------------------------------------------------------------------------
 
 # In-memory cache: (lat, lon) -> (timestamp, result)
 _ensemble_cache: dict[tuple[float, float], tuple[float, dict]] = {}
@@ -87,16 +191,13 @@ def fetch_ensemble(lat: float, lon: float) -> dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# Legacy discrete probability functions (kept for reference/fallback)
+# ---------------------------------------------------------------------------
+
+
 def compute_exceedance_prob(members: list[float], threshold: float) -> float:
-    """Fraction of ensemble members that meet or exceed the threshold.
-
-    Args:
-        members:   List of 31 ensemble temperature values (Fahrenheit).
-        threshold: Temperature threshold to compare against.
-
-    Returns:
-        Float between 0.0 and 1.0.
-    """
+    """Fraction of ensemble members that meet or exceed the threshold."""
     if not members:
         return 0.0
     count = sum(1 for v in members if v >= threshold)
@@ -104,16 +205,7 @@ def compute_exceedance_prob(members: list[float], threshold: float) -> float:
 
 
 def compute_range_prob(members: list[float], lo: float, hi: float) -> float:
-    """Fraction of ensemble members within [lo, hi).
-
-    Args:
-        members: List of ensemble temperature values (Fahrenheit).
-        lo: Lower bound (inclusive).
-        hi: Upper bound (exclusive).
-
-    Returns:
-        Float between 0.0 and 1.0.
-    """
+    """Fraction of ensemble members within [lo, hi)."""
     if not members:
         return 0.0
     count = sum(1 for v in members if lo <= v < hi)
@@ -121,38 +213,20 @@ def compute_range_prob(members: list[float], lo: float, hi: float) -> float:
 
 
 def compute_range_prob_smoothed(members: list[float], lo: float, hi: float) -> float:
-    """Gaussian approximation for range probability.
-
-    Fits a normal distribution to ensemble members and integrates over [lo, hi).
-    More stable than discrete member counting for narrow bands with 31 members.
-    """
+    """Gaussian approximation for range probability (legacy, uses internal sigma)."""
     if not members:
         return 0.0
     mu = statistics.mean(members)
-    sigma = max(statistics.stdev(members) if len(members) > 1 else 1.0, 0.5)
-    from math import erf, sqrt
-
-    def norm_cdf(x: float) -> float:
-        return 0.5 * (1 + erf((x - mu) / (sigma * sqrt(2))))
-
-    return norm_cdf(hi) - norm_cdf(lo)
+    sigma = max(
+        statistics.stdev(members) if len(members) > 1 else 1.0,
+        INTL_SIGMA_FLOOR_F,
+    )
+    return prob_range_gaussian(mu, sigma, lo, hi)
 
 
-def get_ensemble_std(
-    city: str,
-    date: str,
-    city_coords: dict[str, tuple[float, float]],
-) -> float | None:
-    """Get ensemble standard deviation for a city/date.
-
-    Returns None if the date is not in the forecast range.
-    Uses cached forecast data from prior get_forecast/estimate_probability calls.
-    """
-    forecasts = get_forecast(city, city_coords)
-    for day in forecasts:
-        if day["date"] == date:
-            return day["std"]
-    return None
+# ---------------------------------------------------------------------------
+# Forecast accessors
+# ---------------------------------------------------------------------------
 
 
 def get_forecast(
@@ -187,6 +261,53 @@ def get_forecast(
     return forecasts
 
 
+def get_forecast_sigma(
+    city: str,
+    date: str,
+    city_coords: dict[str, tuple[float, float]],
+) -> float | None:
+    """Get forecast uncertainty (sigma) for a city/date.
+
+    For US cities (MOS), returns the calibrated MOS_SIGMA_F constant.
+    For international cities (ensemble), returns ensemble std with floor applied.
+
+    Returns None if the date is not in the forecast range.
+    """
+    icao = CITY_ICAO.get(city)
+    if icao and icao.startswith("K"):
+        # MOS cities: fixed calibrated sigma
+        # Verify date is available in MOS
+        try:
+            mos_data = fetch_mos_forecast(icao)
+            if date in mos_data:
+                return MOS_SIGMA_F
+        except RuntimeError:
+            pass
+        return None
+
+    # International cities: ensemble std with floor
+    forecasts = get_forecast(city, city_coords)
+    for day in forecasts:
+        if day["date"] == date:
+            return max(day["std"], INTL_SIGMA_FLOOR_F)
+    return None
+
+
+# Keep old name as alias for backwards compatibility during transition
+def get_ensemble_std(
+    city: str,
+    date: str,
+    city_coords: dict[str, tuple[float, float]],
+) -> float | None:
+    """Deprecated alias for get_forecast_sigma."""
+    return get_forecast_sigma(city, date, city_coords)
+
+
+# ---------------------------------------------------------------------------
+# Main probability estimator
+# ---------------------------------------------------------------------------
+
+
 def estimate_probability(
     city: str,
     date: str,
@@ -198,13 +319,16 @@ def estimate_probability(
 ) -> float:
     """Estimate probability for a city's max temp on a given date.
 
-    Supports three market types:
-        - "exceedance": P(temp >= threshold)  — discrete member counting
-        - "range":      P(threshold <= temp < threshold_hi)  — Gaussian smoothed
-        - "exact":      P(threshold <= temp < threshold_hi)  — Gaussian smoothed
+    Routes to IEM MOS for US cities (K-prefix ICAO) or Open-Meteo ensemble
+    for international cities. Both paths produce Gaussian CDF probabilities.
 
-    Applies configurable bias correction (subtracts ``bias_f`` from each member)
-    before comparing against the threshold(s).  Default is 0.0 (no correction).
+    Supports three market types:
+        - "exceedance": P(temp >= threshold)
+        - "range":      P(threshold <= temp < threshold_hi)
+        - "exact":      P(threshold <= temp < threshold_hi)
+
+    For ensemble (international) cities, applies bias_f correction.
+    For MOS (US) cities, bias_f is ignored (MOS is pre-calibrated).
 
     Args:
         city:         City name (must be a key in city_coords).
@@ -216,6 +340,7 @@ def estimate_probability(
                       when market_type is "range" or "exact".
         bias_f:       Degrees F to subtract from each ensemble member before comparison.
                       Positive = correct for warm bias. Default 0.0 (no correction).
+                      Ignored for MOS cities.
 
     Returns:
         Float between 0.0 and 1.0.
@@ -229,20 +354,78 @@ def estimate_probability(
             f"threshold_hi is required for market_type='{market_type}'"
         )
 
+    # Route: US cities use MOS, international use ensemble
+    icao = CITY_ICAO.get(city)
+    use_mos = icao is not None and icao.startswith("K")
+
+    if use_mos:
+        return _estimate_mos(icao, city, date, threshold, market_type, threshold_hi)
+    else:
+        return _estimate_ensemble(
+            city, date, threshold, city_coords, market_type, threshold_hi, bias_f,
+        )
+
+
+def _estimate_mos(
+    icao: str,
+    city: str,
+    date: str,
+    threshold: float,
+    market_type: str,
+    threshold_hi: float | None,
+) -> float:
+    """MOS path: point forecast + calibrated sigma → Gaussian CDF."""
+    mos_data = fetch_mos_forecast(icao)
+    if date not in mos_data:
+        available = list(mos_data.keys())
+        raise ValueError(
+            f"MOS forecast not available for {city} ({icao}) on {date}. "
+            f"Available dates: {available}"
+        )
+
+    mu = mos_data[date]
+    sigma = MOS_SIGMA_F
+
+    logger.info(
+        "MOS %s %s: mu=%.1f sigma=%.1f threshold=%.0f type=%s",
+        city, date, mu, sigma, threshold, market_type,
+    )
+
+    if market_type == "exceedance":
+        return prob_exceedance_gaussian(mu, sigma, threshold)
+    elif market_type in ("range", "exact"):
+        return prob_range_gaussian(mu, sigma, threshold, threshold_hi)  # type: ignore[arg-type]
+    else:
+        raise ValueError(f"Unknown market_type '{market_type}'")
+
+
+def _estimate_ensemble(
+    city: str,
+    date: str,
+    threshold: float,
+    city_coords: dict[str, tuple[float, float]],
+    market_type: str,
+    threshold_hi: float | None,
+    bias_f: float,
+) -> float:
+    """Ensemble path: 31 members → bias-corrected Gaussian CDF."""
     forecasts = get_forecast(city, city_coords)
 
     for day in forecasts:
         if day["date"] == date:
             corrected = [v - bias_f for v in day["members"]]
+            mu = statistics.mean(corrected)
+            sigma = max(
+                statistics.stdev(corrected) if len(corrected) > 1 else 1.0,
+                INTL_SIGMA_FLOOR_F,
+            )
+
             if market_type == "exceedance":
-                return compute_exceedance_prob(corrected, threshold)
+                return prob_exceedance_gaussian(mu, sigma, threshold)
             elif market_type in ("range", "exact"):
-                return compute_range_prob_smoothed(corrected, threshold, threshold_hi)  # type: ignore[arg-type]
+                return prob_range_gaussian(mu, sigma, threshold, threshold_hi)  # type: ignore[arg-type]
             else:
-                raise ValueError(
-                    f"Unknown market_type '{market_type}'. "
-                    f"Expected 'exceedance', 'range', or 'exact'."
-                )
+                raise ValueError(f"Unknown market_type '{market_type}'")
 
     available = [d["date"] for d in forecasts]
     raise ValueError(

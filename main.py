@@ -15,8 +15,8 @@ import sys
 from simmer_sdk import SimmerClient
 
 from backtest import log_forecast_snapshot, run_backtest_cycle, run_backtest_scan, score_predictions
-from config import CITY_COORDS, Config
-from noaa import estimate_probability, get_ensemble_std, get_forecast
+from config import CITY_BIAS_F, CITY_COORDS, CITY_ICAO, MOS_SIGMA_F, Config
+from noaa import estimate_probability, fetch_mos_forecast, get_forecast, get_forecast_sigma
 from scanner import discover_weather_contracts, discover_clob_weather_contracts, import_and_discover
 from strategy import apply_depth_constraints, evaluate_contract, format_signal_table, rank_signals
 
@@ -80,7 +80,7 @@ def scan(config: Config, do_import: bool = False, use_clob: bool = False) -> lis
                 "threshold": c.threshold_f,
                 "city_coords": CITY_COORDS,
                 "market_type": c.market_type,
-                "bias_f": config.warm_bias_f,
+                "bias_f": CITY_BIAS_F.get(c.city, 0.0),
             }
             if c.market_type in ("range", "exact"):
                 noaa_kwargs["threshold_hi"] = c.threshold_hi_f
@@ -89,8 +89,8 @@ def scan(config: Config, do_import: bool = False, use_clob: bool = False) -> lis
             logger.warning("NOAA lookup failed for %s: %s", c.market_id, e)
             continue
 
-        ens_std = get_ensemble_std(c.city, c.date, CITY_COORDS)
-        signal = evaluate_contract(c, noaa_prob, config, ensemble_std=ens_std)
+        forecast_sigma = get_forecast_sigma(c.city, c.date, CITY_COORDS)
+        signal = evaluate_contract(c, noaa_prob, config, ensemble_std=forecast_sigma)
         if signal is not None:
             signals.append(signal)
 
@@ -223,7 +223,7 @@ def backtest(config: Config, use_clob: bool = False, do_import: bool = False) ->
                 "threshold": c.threshold_f,
                 "city_coords": CITY_COORDS,
                 "market_type": c.market_type,
-                "bias_f": config.warm_bias_f,
+                "bias_f": CITY_BIAS_F.get(c.city, 0.0),
             }
             if c.market_type in ("range", "exact"):
                 noaa_kwargs["threshold_hi"] = c.threshold_hi_f
@@ -233,16 +233,30 @@ def backtest(config: Config, use_clob: bool = False, do_import: bool = False) ->
             continue
 
         # Log forecast snapshot for day-0 validation
-        forecasts = get_forecast(c.city, CITY_COORDS)
-        for day in forecasts:
-            if day["date"] == c.date:
-                log_forecast_snapshot(
-                    c.city, c.date, day["mean"], day["std"], len(day["members"]),
-                )
-                break
+        icao = CITY_ICAO.get(c.city)
+        use_mos = icao is not None and icao.startswith("K")
+        if use_mos:
+            try:
+                mos_data = fetch_mos_forecast(icao)
+                if c.date in mos_data:
+                    log_forecast_snapshot(
+                        c.city, c.date, mos_data[c.date], MOS_SIGMA_F,
+                        member_count=1, source="mos",
+                    )
+            except RuntimeError as e:
+                logger.warning("MOS snapshot failed for %s: %s", c.city, e)
+        else:
+            forecasts = get_forecast(c.city, CITY_COORDS)
+            for day in forecasts:
+                if day["date"] == c.date:
+                    log_forecast_snapshot(
+                        c.city, c.date, day["mean"], day["std"],
+                        len(day["members"]), source="ensemble",
+                    )
+                    break
 
-        ens_std = get_ensemble_std(c.city, c.date, CITY_COORDS)
-        signal = evaluate_contract(c, noaa_prob, config, ensemble_std=ens_std)
+        forecast_sigma = get_forecast_sigma(c.city, c.date, CITY_COORDS)
+        signal = evaluate_contract(c, noaa_prob, config, ensemble_std=forecast_sigma)
         if signal is not None:
             all_signals.append(signal)
 

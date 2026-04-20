@@ -2,13 +2,26 @@
 
 Weather arbitrage bot. Compares NOAA ensemble forecasts against Polymarket weather contract prices, identifies mispricings, sizes via Kelly criterion, validates orderbook depth.
 
-## Status (2026-04-16)
+## Status (2026-04-20)
 
-Model calibration v2 deployed. Six fixes: removed destructive 2F bias, Gaussian smoothing for range/exact,
-min price floor ($0.08), ensemble spread discount, forecast snapshot logging, Brier scoring bug fix.
-First backtest Brier was 0.40 (worse than random). Post-fix signals are all >= $0.08, fewer but higher quality.
+**Model v3 deployed.** Major fixes based on v2 backtest analysis (36 trades, April 16-17):
 
-**Next step:** Accumulate 3-5 days of data with v2 model, resolve + score to validate improvement. Cron running at 10AM/6PM.
+v2 results: Brier 0.12 (good), but P&L was -$7.24 excluding one lucky Karachi trade (+$337).
+Root causes identified: overconfident sigma, YES-side loss machine, duplicate trade logging, no fee accounting.
+
+v3 fixes:
+1. **Empirical error floor** — `compute_range_prob_smoothed` sigma floored at 2.5°F (was using ensemble std ~0.8°F, true forecast error ~3°F). Prevents overconfident narrow-bin predictions.
+2. **Per-city bias corrections** — `CITY_BIAS_F` dict in config.py. NYC -3.0°F, LA -3.2°F, Karachi +2.4°F, etc. Damped 50% from observed errors.
+3. **Block YES-exact trades** — exact bins (~1.8°F) too narrow for model MAE. Only NO-side exact trades allowed.
+4. **YES-side edge premium** — YES trades require min_edge + 0.10 extra. Falls back to NO if available.
+5. **Removed ensemble spread discount** — data showed low-std cities had biggest errors (backwards).
+6. **Notional exposure cap** — max 5x notional/position ratio to prevent penny-contract leverage.
+7. **Dedup fix** — `run_backtest_scan` now deduplicates by (market_id, target_date). Existing data cleaned.
+8. **Fee accounting** — 2% Polymarket taker fee included in P&L scoring.
+9. **Enhanced scoring** — per-side/type breakdowns, model-vs-market Brier, P&L excl best trade, consistency ratio.
+10. **Cron fixed** — absolute python path (was `source .venv/bin/activate` which fails in cron's /bin/sh).
+
+**Next step:** Accumulate v3 data for 15-20 days (target 200+ unique city-date observations). Go-live criteria: model Brier < market Brier, P&L positive excl best trade, NO-side win rate > 70%.
 
 ---
 
@@ -99,19 +112,17 @@ Env vars from `.env` (gitignored). Template: `.env.template`.
 ## Known Issues
 - `daily_loss_limit` config exists but not enforced (no state tracking)
 - Gamma API doesn't index weather markets — use `--clob` path instead
-- GFS ensemble: 31 members -> now Gaussian-smoothed for range/exact (was noisy with discrete counting)
-- GFS bias: default 0.0 now (was 2F, found destructive). Per-city corrections TBD after more data
-- Resolution source mismatch: NOAA grid points vs Wunderground weather stations (unquantified)
+- Resolution source mismatch: NOAA grid points vs Open-Meteo Archive (both grid-based, but interpolation may differ)
 - No test suite yet
-- `--backtest`/`--resolve`/`--score` CLI flags wired and working (2026-04-16)
-- Austin missing from CITY_COORDS (4 contracts skipped)
-- Calibration mid-range (20-70%) has poor sample size — need more data
+- Per-city bias corrections seeded from only 16 city-days (n=1 per city). Update `CITY_BIAS_F` once n >= 20 per city.
+- NO-side win rate may be partially base rate (narrow bins are unlikely regardless of model). Need model-vs-market Brier comparison to confirm alpha.
+- Correlated trades: multiple bins on same city-date inflate effective trade count. True independent N ≈ unique city-dates, not total trades.
 
-## Next Steps (as of 2026-04-16)
-1. **Accumulate v2 data** — cron running 10AM/6PM daily. Need 3-5 days before meaningful scoring.
-2. **Resolve + score** — after 2026-04-17, run `--resolve --score` to check v2 Brier vs v1's 0.40.
-3. **Per-city bias corrections** — v2 day-0 shows MAE=2.9F, Bias=-0.6F (slight cool). Tier B cities have -2.0F bias (model runs cold for London/Paris/Seoul/Toronto). Fit per-tier or per-city corrections once n >= 20 per city.
-4. **Add Austin** to CITY_COORDS (30.2672, -97.7431) — 4 contracts currently skipped.
+## Next Steps (as of 2026-04-20)
+1. **Accumulate v3 data** — cron running 10AM/6PM daily. Target 200+ unique city-date observations (~15 days).
+2. **Score v3 separately** — trades logged with `model_version: "v3"`. Compare v3 P&L and Brier against v2 baseline.
+3. **Update per-city bias** — refresh `CITY_BIAS_F` once each city has n >= 10 observations. Consider seasonal adjustments.
+4. **Enforce daily loss limit** — add state tracking to cap losses at 15% of bankroll per day.
 5. **Enforce daily loss limit** — `daily_loss_limit=0.15` exists in config but no state tracking.
 6. **Test suite** — unit tests for noaa probability functions, strategy edge calculation, backtest scoring.
 7. **Go live** — only after Brier < 0.25 and positive P&L over 50+ paper trades.
