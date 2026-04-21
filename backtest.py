@@ -19,7 +19,8 @@ from pathlib import Path
 
 import httpx
 
-from config import CITY_COORDS
+from config import CITY_COORDS, CITY_ICAO, CITY_TIMEZONE, MODEL_VERSION
+from noaa import fetch_metar_daily_high
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,12 @@ def _load_jsonl(path: Path) -> list[dict]:
         return []
     records: list[dict] = []
     for line in path.read_text().strip().split("\n"):
-        if line.strip():
+        if not line.strip():
+            continue
+        try:
             records.append(json.loads(line))
+        except json.JSONDecodeError:
+            logger.warning("Skipping corrupt JSONL line in %s: %s", path.name, line[:80])
     return records
 
 
@@ -141,12 +146,12 @@ def log_paper_trade(signal) -> None:
         "edge": round(signal.edge, 4),
         "side": signal.side,
         "position_usd": round(signal.suggested_amount, 2),
-        "effective_price": round(signal.effective_price, 4) if signal.effective_price else signal.market_price,
-        "slippage": round(signal.slippage, 4) if signal.slippage else 0.0,
-        "depth_available": round(signal.depth_available, 2) if signal.depth_available else None,
+        "effective_price": round(signal.effective_price, 4) if signal.effective_price is not None else signal.market_price,
+        "slippage": round(signal.slippage, 4) if signal.slippage is not None else 0.0,
+        "depth_available": round(signal.depth_available, 2) if signal.depth_available is not None else None,
         "confidence": signal.confidence,
         "market_id": c.market_id,
-        "model_version": "v3",
+        "model_version": MODEL_VERSION,
     })
 
 
@@ -159,15 +164,27 @@ def fetch_actual_temperature(
     city: str,
     target_date: date,
     timeout: float = 10.0,
-) -> float | None:
-    """Fetch observed daily max from Open-Meteo Archive API.
+) -> tuple[float | None, str]:
+    """Fetch observed daily max, preferring IEM METAR over Open-Meteo Archive.
 
-    The archive API typically has ~24h lag.  Returns temperature in
-    Fahrenheit, or None if data is unavailable.
+    METAR provides airport station data — the same underlying source as
+    Weather Underground (Polymarket's resolution oracle). Falls back to
+    Open-Meteo Archive (grid-interpolated) if METAR is unavailable.
+
+    Returns (temperature_f, source) where source is "metar" or "open-meteo".
     """
+    # Try METAR first (station-aligned with Weather Underground)
+    icao = CITY_ICAO.get(city)
+    tz_name = CITY_TIMEZONE.get(city)
+    if icao and tz_name:
+        metar_temp = fetch_metar_daily_high(icao, target_date, tz_name, timeout=timeout)
+        if metar_temp is not None:
+            return metar_temp, "metar"
+
+    # Fall back to Open-Meteo Archive (grid-interpolated)
     coords = CITY_COORDS.get(city)
     if not coords:
-        return None
+        return None, "none"
 
     lat, lon = coords
 
@@ -186,13 +203,13 @@ def fetch_actual_temperature(
         data = resp.json()
     except Exception as exc:
         logger.debug("Archive API failed for %s %s: %s", city, target_date, exc)
-        return None
+        return None, "none"
 
     daily = data.get("daily", {})
     temps = daily.get("temperature_2m_max", [])
     if temps and temps[0] is not None:
-        return float(temps[0])
-    return None
+        return float(temps[0]), "open-meteo"
+    return None, "none"
 
 
 def _check_outcome(
@@ -303,8 +320,8 @@ def resolve_outcomes(days_back: int = 5) -> int:
         city = rec.get("city", "")
         winner = result["winner"]  # "Yes" or "No"
 
-        # Also fetch actual temp from archive for forecast bias tracking (optional)
-        actual_temp = fetch_actual_temperature(city, target) if city in CITY_COORDS else None
+        # Fetch actual temp from METAR (preferred) or Open-Meteo Archive for bias tracking
+        actual_temp, temp_source = fetch_actual_temperature(city, target) if city in CITY_COORDS else (None, "none")
 
         _append_jsonl(OUTCOMES, {
             "ts": _ts(),
@@ -314,13 +331,58 @@ def resolve_outcomes(days_back: int = 5) -> int:
             "winner": winner,
             "source": "polymarket",
             "actual_high_f": round(actual_temp, 1) if actual_temp is not None else None,
+            "temp_source": temp_source,
         })
 
-        temp_str = f" (actual={actual_temp:.1f}F)" if actual_temp else ""
+        temp_str = f" (actual={actual_temp:.1f}F via {temp_source})" if actual_temp else ""
         print(f"  RESOLVED: {city} {target_date_str} {market_id[:16]}... -> {winner} won{temp_str}")
         resolved += 1
 
     return resolved
+
+
+def refresh_outcome_temps() -> int:
+    """Re-fetch actual_high_f for all existing outcomes using METAR.
+
+    Rewrites outcomes.jsonl with METAR-sourced temperatures, preserving
+    all other fields (winner, market_id, etc.). This fixes the resolution
+    mismatch from the old Open-Meteo grid-interpolated temperatures.
+    """
+    outcomes = _load_jsonl(OUTCOMES)
+    if not outcomes:
+        return 0
+
+    updated = 0
+    for rec in outcomes:
+        city = rec.get("city", "")
+        target_date_str = rec.get("target_date", "")
+        if not city or not target_date_str:
+            continue
+
+        try:
+            target = date.fromisoformat(target_date_str)
+        except ValueError:
+            continue
+
+        actual_temp, temp_source = fetch_actual_temperature(city, target)
+        if actual_temp is not None:
+            old_temp = rec.get("actual_high_f")
+            rec["actual_high_f"] = round(actual_temp, 1)
+            rec["temp_source"] = temp_source
+            if old_temp is not None and abs(actual_temp - old_temp) > 0.5:
+                logger.info(
+                    "  %s %s: %.1f -> %.1f (%s, delta %+.1fF)",
+                    city, target_date_str, old_temp, actual_temp,
+                    temp_source, actual_temp - old_temp,
+                )
+                updated += 1
+
+    # Rewrite the file
+    import json as _json
+    OUTCOMES.write_text(
+        "\n".join(_json.dumps(rec) for rec in outcomes) + "\n"
+    )
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +442,8 @@ def score_predictions() -> dict | None:
     total_pnl = 0.0
     brier_scores: list[float] = []
     trade_pnls: list[float] = []
+    poly_trade_count = 0
+    inferred_trade_count = 0
     # Per-category tracking
     cat_stats: dict[str, dict] = {}
 
@@ -401,9 +465,9 @@ def score_predictions() -> dict | None:
 
         # Use Polymarket resolution (ground truth)
         won = _check_trade_won(trade, outcomes_by_market)
-
-        # Fallback to old _check_outcome for legacy outcomes without market_id
-        if won is None:
+        if won is not None:
+            poly_trade_count += 1
+        else:
             key = (trade["city"], trade["target_date"])
             outcome = outcomes_by_key.get(key)
             if outcome and "actual_high_f" in outcome and outcome["actual_high_f"] is not None:
@@ -414,6 +478,8 @@ def score_predictions() -> dict | None:
                     trade["threshold_hi_f"],
                     trade["side"],
                 )
+                if won is not None:
+                    inferred_trade_count += 1
 
         if won is None:
             continue
@@ -507,7 +573,7 @@ def score_predictions() -> dict | None:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     print(f"\n{'='*60}")
     print(f"  SCORE REPORT  [{ts}]")
-    print(f"  Resolution source: Polymarket (ground truth)")
+    print(f"  Resolution: {poly_trade_count} Polymarket (ground truth), {inferred_trade_count} inferred from temp")
     print(f"{'='*60}")
     print(f"  Outcomes resolved:   {result['outcomes_available']}")
     print(f"  Predictions scored:  {len(all_brier)}")
@@ -623,7 +689,7 @@ def score_predictions() -> dict | None:
 # ---------------------------------------------------------------------------
 
 
-def run_backtest_scan(signals: list, ranked: list) -> None:
+def run_backtest_scan(signals: list, ranked: list, max_city_date_exposure: float = 50.0, max_daily_exposure: float = 200.0) -> None:
     """Log predictions and paper trades from a completed scan.
 
     Called from main.py after scan() produces signals.
@@ -633,6 +699,7 @@ def run_backtest_scan(signals: list, ranked: list) -> None:
     Args:
         signals: All signals (pre-depth-check) with noaa_prob set.
         ranked: Final fillable signals (post-depth-check, ranked).
+        max_city_date_exposure: Max USD per city-date pair.
     """
     # Load existing keys to deduplicate
     existing_preds = _load_jsonl(PREDICTIONS)
@@ -667,22 +734,49 @@ def run_backtest_scan(signals: list, ranked: list) -> None:
         seen_pred_keys.add(key)
         logged_preds += 1
 
-    # Log fillable signals as paper trades (deduplicated)
+    # Log fillable signals as paper trades (deduplicated, city-date capped)
     logged_trades = 0
     skipped_trades = 0
+    capped_trades = 0
+    city_date_exposure: dict[tuple[str, str], float] = {}
+    daily_exposure: dict[str, float] = {}
     for s in ranked:
         key = (s.contract.market_id, s.contract.date)
         if key in seen_trade_keys:
             skipped_trades += 1
             continue
+        cd_key = (s.contract.city, s.contract.date)
+        current = city_date_exposure.get(cd_key, 0.0)
+        remaining = max_city_date_exposure - current
+        if remaining <= 0:
+            capped_trades += 1
+            continue
+        if s.suggested_amount > remaining:
+            s.suggested_amount = round(remaining, 2)
+            capped_trades += 1
+
+        # Daily aggregate exposure cap
+        day = s.contract.date
+        day_current = daily_exposure.get(day, 0.0)
+        day_remaining = max_daily_exposure - day_current
+        if day_remaining <= 0:
+            capped_trades += 1
+            continue
+        if s.suggested_amount > day_remaining:
+            s.suggested_amount = round(day_remaining, 2)
+            capped_trades += 1
+
         log_paper_trade(s)
+        city_date_exposure[cd_key] = current + s.suggested_amount
+        daily_exposure[day] = day_current + s.suggested_amount
         seen_trade_keys.add(key)
         logged_trades += 1
 
     skipped_msg = ""
     if skipped_preds or skipped_trades:
         skipped_msg = f" (skipped {skipped_preds} dup preds, {skipped_trades} dup trades)"
-    print(f"\n  Logged {logged_preds} predictions, {logged_trades} paper trades to state/{skipped_msg}")
+    cap_msg = f", {capped_trades} city-date capped" if capped_trades else ""
+    print(f"\n  Logged {logged_preds} predictions, {logged_trades} paper trades to state/{skipped_msg}{cap_msg}")
 
 
 def run_backtest_cycle(resolve: bool = True, score: bool = True) -> None:

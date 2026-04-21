@@ -5,19 +5,25 @@ Supports two forecast sources:
     Point forecast calibrated to airport station — matches Polymarket's WU source.
   - Open-Meteo GFS Ensemble (31 members) for international cities
     Grid-interpolated forecast with Gaussian smoothing.
+
+Also provides IEM METAR station observations for resolution verification
+(same underlying data source as Weather Underground / Polymarket).
 """
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import statistics
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from math import erf, sqrt
+from zoneinfo import ZoneInfo
 
 import httpx
 
-from config import CITY_ICAO, INTL_SIGMA_FLOOR_F, MOS_SIGMA_F
+from config import CITY_ICAO, CITY_TIMEZONE, INTL_SIGMA_FLOOR_F, MOS_SIGMA_F
 
 logger = logging.getLogger(__name__)
 
@@ -105,12 +111,125 @@ def fetch_mos_forecast(icao: str, runtime: str | None = None) -> dict[str, float
 
         if ft.hour == 0:
             # 00Z: this is the daily HIGH for the previous calendar day
+            temp_f = float(n_x)
+            if temp_f < -60 or temp_f > 140:
+                logger.warning("MOS %s: rejecting implausible temp %.1fF", icao, temp_f)
+                continue
             target_date = (ft - timedelta(days=1)).strftime("%Y-%m-%d")
-            result[target_date] = float(n_x)
+            result[target_date] = temp_f
         # Skip 12Z entries (overnight lows)
 
     _mos_cache[cache_key] = (now, result)
     logger.info("MOS %s: fetched %d daily highs %s", icao, len(result), list(result.keys()))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# IEM METAR station observations (actual daily highs)
+# ---------------------------------------------------------------------------
+
+IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
+
+_metar_cache: dict[tuple[str, str], tuple[float, float | None]] = {}
+_METAR_CACHE_TTL = 3600  # 1 hour (observations don't change)
+_metar_last_call: float = 0.0
+_METAR_THROTTLE: float = 1.0  # minimum seconds between IEM requests
+
+
+def fetch_metar_daily_high(
+    icao: str,
+    target_date: date,
+    tz_name: str,
+    timeout: float = 15.0,
+) -> float | None:
+    """Fetch observed daily max temperature from IEM ASOS/METAR data.
+
+    Queries hourly tmpf observations, converts to local timezone, and
+    returns max(tmpf) for the local calendar day. This matches how
+    Weather Underground (Polymarket's oracle) computes daily highs.
+    """
+    global _metar_last_call
+
+    cache_key = (icao, target_date.isoformat())
+    now = time.monotonic()
+    if cache_key in _metar_cache:
+        cached_time, cached_result = _metar_cache[cache_key]
+        if now - cached_time < _METAR_CACHE_TTL:
+            return cached_result
+
+    # Throttle requests to avoid 429
+    elapsed = now - _metar_last_call
+    if elapsed < _METAR_THROTTLE:
+        time.sleep(_METAR_THROTTLE - elapsed)
+
+    # Request a 2-day UTC window to cover any timezone's local calendar day
+    utc_start = target_date - timedelta(days=1)
+    utc_end = target_date + timedelta(days=1)
+
+    params = {
+        "station": icao,
+        "data": "tmpf",
+        "year1": utc_start.year,
+        "month1": utc_start.month,
+        "day1": utc_start.day,
+        "year2": utc_end.year,
+        "month2": utc_end.month,
+        "day2": utc_end.day,
+        "tz": "UTC",
+        "format": "comma",
+        "latlon": "no",
+    }
+
+    try:
+        resp = httpx.get(IEM_ASOS_URL, params=params, timeout=timeout)
+        _metar_last_call = time.monotonic()
+    except (httpx.TimeoutException, httpx.ConnectError) as exc:
+        logger.warning("METAR fetch failed for %s: %s", icao, exc)
+        return None
+
+    if resp.status_code != 200:
+        logger.warning("METAR API returned %d for %s", resp.status_code, icao)
+        return None
+
+    tz = ZoneInfo(tz_name)
+    temps: list[float] = []
+
+    reader = csv.reader(io.StringIO(resp.text))
+    for row in reader:
+        if not row or row[0].startswith("#"):
+            continue
+        if row[0] == "station":
+            continue
+        try:
+            utc_dt = datetime.strptime(row[1].strip(), "%Y-%m-%d %H:%M").replace(
+                tzinfo=timezone.utc
+            )
+            local_dt = utc_dt.astimezone(tz)
+            if local_dt.date() != target_date:
+                continue
+            tmpf_str = row[2].strip()
+            if tmpf_str == "M" or not tmpf_str:
+                continue
+            tmpf = float(tmpf_str)
+            if -60 < tmpf < 150:
+                temps.append(tmpf)
+        except (ValueError, IndexError):
+            continue
+
+    if len(temps) < 4:
+        logger.warning(
+            "METAR %s %s: only %d observations (need ≥4), returning None",
+            icao, target_date, len(temps),
+        )
+        _metar_cache[cache_key] = (time.monotonic(), None)
+        return None
+
+    result = max(temps)
+    _metar_cache[cache_key] = (time.monotonic(), result)
+    logger.info(
+        "METAR %s %s: daily high %.1f°F from %d observations",
+        icao, target_date, result, len(temps),
+    )
     return result
 
 

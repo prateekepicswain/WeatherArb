@@ -14,7 +14,7 @@ import sys
 
 from simmer_sdk import SimmerClient
 
-from backtest import log_forecast_snapshot, run_backtest_cycle, run_backtest_scan, score_predictions
+from backtest import log_forecast_snapshot, refresh_outcome_temps, run_backtest_cycle, run_backtest_scan, score_predictions
 from config import CITY_BIAS_F, CITY_COORDS, CITY_ICAO, MOS_SIGMA_F, Config
 from noaa import estimate_probability, fetch_mos_forecast, get_forecast, get_forecast_sigma
 from scanner import discover_weather_contracts, discover_clob_weather_contracts, import_and_discover
@@ -152,8 +152,36 @@ def trade(config: Config, do_import: bool = False, use_clob: bool = False,
         return
 
     client = build_client(config)
+    city_date_exposure: dict[tuple[str, str], float] = {}
+    daily_exposure: dict[str, float] = {}
 
     for signal in ranked:
+        # Per-city-date exposure cap
+        key = (signal.contract.city, signal.contract.date)
+        current = city_date_exposure.get(key, 0.0)
+        remaining = config.max_city_date_exposure - current
+        if remaining <= 0:
+            logger.info("Skip %s %s — city-date cap reached ($%.0f)",
+                        key[0], key[1], config.max_city_date_exposure)
+            continue
+        if signal.suggested_amount > remaining:
+            logger.info("Cap %s %s from $%.2f to $%.2f (city-date limit)",
+                        key[0], key[1], signal.suggested_amount, remaining)
+            signal.suggested_amount = round(remaining, 2)
+
+        # Daily aggregate exposure cap
+        day = signal.contract.date
+        day_current = daily_exposure.get(day, 0.0)
+        day_remaining = config.max_daily_exposure - day_current
+        if day_remaining <= 0:
+            logger.info("Skip %s %s — daily cap reached ($%.0f)",
+                        signal.contract.city, day, config.max_daily_exposure)
+            continue
+        if signal.suggested_amount > day_remaining:
+            logger.info("Cap %s %s from $%.2f to $%.2f (daily limit)",
+                        signal.contract.city, day, signal.suggested_amount, day_remaining)
+            signal.suggested_amount = round(day_remaining, 2)
+
         logger.info(
             "Placing %s %s on %s (%s %.0f°F %s) — $%.2f",
             config.mode.upper(),
@@ -181,6 +209,8 @@ def trade(config: Config, do_import: bool = False, use_clob: bool = False,
                     "  -> Filled %.2f shares @ %.2f (cost=$%.2f)",
                     result.shares_bought, result.new_price, result.cost,
                 )
+                city_date_exposure[key] = current + signal.suggested_amount
+                daily_exposure[day] = day_current + signal.suggested_amount
             else:
                 logger.warning("  -> Trade failed: %s", result.error or result.skip_reason)
         except Exception:
@@ -276,7 +306,7 @@ def backtest(config: Config, use_clob: bool = False, do_import: bool = False) ->
     print(f"\n{len(ranked)} tradeable / {len(all_signals)} total signal(s) from {len(contracts)} contracts.\n")
 
     # Phase 2: Log predictions + paper trades
-    run_backtest_scan(all_signals, ranked)
+    run_backtest_scan(all_signals, ranked, max_city_date_exposure=config.max_city_date_exposure, max_daily_exposure=config.max_daily_exposure)
 
     # Phase 3: Resolve + score
     run_backtest_cycle(resolve=True, score=True)
@@ -294,7 +324,9 @@ def main() -> None:
     parser.add_argument("--backtest", action="store_true",
                         help="Full backtest cycle: scan + log predictions/trades + resolve + score")
     parser.add_argument("--resolve", action="store_true",
-                        help="Resolve past outcomes only (fetch actuals from Open-Meteo Archive)")
+                        help="Resolve past outcomes only (fetch actuals via METAR/Open-Meteo)")
+    parser.add_argument("--refresh-temps", action="store_true",
+                        help="Re-fetch actual temps for all outcomes using METAR (fixes grid mismatch)")
     parser.add_argument("--score", action="store_true",
                         help="Score existing predictions/trades against resolved outcomes")
     args = parser.parse_args()
@@ -307,6 +339,13 @@ def main() -> None:
 
     logger.info("WeatherArb starting — mode=%s venue=%s bankroll=$%.0f",
                 config.mode, config.venue, config.bankroll)
+
+    # --- Refresh temps with METAR ---
+    if args.refresh_temps:
+        print("\n  Refreshing outcome temps with METAR station data...")
+        n = refresh_outcome_temps()
+        print(f"  {n} outcomes updated with METAR temps.")
+        return
 
     # --- Standalone resolve/score (no scan needed) ---
     if args.resolve and not args.backtest:

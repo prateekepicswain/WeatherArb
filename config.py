@@ -42,10 +42,10 @@ CITY_COORDS: dict[str, tuple[float, float]] = {
     "Jakarta":       (-6.1256, 106.6558),   # WIHH
     "Karachi":       (24.9065, 67.1609),    # OPKC
     "Kuala Lumpur":  (2.7456, 101.7099),    # WMKK
-    "London":        (51.4700, -0.4543),    # EGLL
+    "London":        (51.5053, 0.0553),     # EGLC City Airport (Polymarket resolution station)
     "Lucknow":       (26.7606, 80.8893),    # VILK
     "Manila":        (14.5086, 121.0198),   # RPLL
-    "Paris":         (49.0097, 2.5479),     # LFPG
+    "Paris":         (48.9694, 2.4414),     # LFPB Le Bourget (Polymarket resolution station)
     "Seoul":         (37.4602, 126.4407),   # RKSI
     "Shanghai":      (31.1443, 121.8052),   # ZSPD
     "Shenzhen":      (22.6393, 113.8107),   # ZGSZ
@@ -81,14 +81,14 @@ CITY_ICAO: dict[str, str] = {
     "Chengdu":       "ZUUU",
     "Chongqing":     "ZUCK",
     "Guangzhou":     "ZGGG",
-    "Hong Kong":     "VHHH",
+    "Hong Kong":     "VHHH",    # TODO: verify — Polymarket may use HKO King's Park
     "Jakarta":       "WIHH",
-    "Karachi":       "OPKC",
+    "Karachi":       "OPKC",    # TODO: verify — Polymarket may use OPMR Masroor Airbase
     "Kuala Lumpur":  "WMKK",
-    "London":        "EGLL",
+    "London":        "EGLC",    # City Airport (was EGLL Heathrow — wrong station)
     "Lucknow":       "VILK",
     "Manila":        "RPLL",
-    "Paris":         "LFPG",
+    "Paris":         "LFPB",    # Le Bourget (was LFPG CDG — wrong station)
     "Seoul":         "RKSI",
     "Shanghai":      "ZSPD",
     "Shenzhen":      "ZGSZ",
@@ -169,7 +169,61 @@ CITY_BIAS_F: dict[str, float] = {
     "Toronto":       -0.3,
     "Hong Kong":      1.6,
     "Karachi":        2.4,
+    # v4: April 14-20 observations (damped ~50% from raw error)
+    "Singapore":     -5.0,
+    "Chengdu":       -3.0,
+    "Beijing":       -2.0,
+    "Taipei":         1.5,
+    "Tokyo":         -1.0,
 }
+
+# ---------------------------------------------------------------------------
+# Timezone mapping for METAR daily-high computation
+#   Weather Underground (Polymarket's oracle) reports daily highs based on
+#   the station's local calendar day. We need this to align METAR UTC
+#   observations with the correct local date.
+# ---------------------------------------------------------------------------
+CITY_TIMEZONE: dict[str, str] = {
+    # US cities
+    "NYC":           "America/New_York",
+    "Miami":         "America/New_York",
+    "LA":            "America/Los_Angeles",
+    "Chicago":       "America/Chicago",
+    "Denver":        "America/Denver",
+    "Atlanta":       "America/New_York",
+    "Dallas":        "America/Chicago",
+    "Phoenix":       "America/Phoenix",
+    "Seattle":       "America/Los_Angeles",
+    "Houston":       "America/Chicago",
+    "San Francisco": "America/Los_Angeles",
+    "Boston":        "America/New_York",
+    "Austin":        "America/Chicago",
+    # International cities
+    "Auckland":      "Pacific/Auckland",
+    "Beijing":       "Asia/Shanghai",
+    "Busan":         "Asia/Seoul",
+    "Chengdu":       "Asia/Shanghai",
+    "Chongqing":     "Asia/Shanghai",
+    "Guangzhou":     "Asia/Shanghai",
+    "Hong Kong":     "Asia/Hong_Kong",
+    "Jakarta":       "Asia/Jakarta",
+    "Karachi":       "Asia/Karachi",
+    "Kuala Lumpur":  "Asia/Kuala_Lumpur",
+    "London":        "Europe/London",
+    "Lucknow":       "Asia/Kolkata",
+    "Manila":        "Asia/Manila",
+    "Paris":         "Europe/Paris",
+    "Seoul":         "Asia/Seoul",
+    "Shanghai":      "Asia/Shanghai",
+    "Shenzhen":      "Asia/Shanghai",
+    "Singapore":     "Asia/Singapore",
+    "Taipei":        "Asia/Taipei",
+    "Tokyo":         "Asia/Tokyo",
+    "Toronto":       "America/Toronto",
+    "Wuhan":         "Asia/Shanghai",
+}
+
+MODEL_VERSION: str = "v5"
 
 
 @dataclass
@@ -189,6 +243,12 @@ class Config:
     venue: str = "sim"                     # "sim" | "polymarket" | "kalshi"
     warm_bias_f: float = 0.0               # ensemble bias correction (°F subtracted)
     min_market_price: float = 0.08         # skip contracts priced below this
+    block_yes_side: bool = True            # block all YES-side trades (2W/11L all-time)
+    max_city_date_exposure: float = 50.0   # max USD per city-date pair
+    max_daily_exposure: float = 200.0      # max total USD deployed per target date
+    use_flat_sizing: bool = True           # flat $N per trade instead of Kelly
+    flat_size_usd: float = 15.0            # flat position size when use_flat_sizing=True
+    block_intl_exact: bool = True          # block exact-bin trades for international cities
 
     def __repr__(self) -> str:
         return (
@@ -217,6 +277,12 @@ class Config:
             raise ValueError(f"warm_bias_f must be in [-10, 10], got {self.warm_bias_f}")
         if not 0 < self.min_market_price <= 1.0:
             raise ValueError(f"min_market_price must be in (0, 1], got {self.min_market_price}")
+        if self.max_city_date_exposure <= 0:
+            raise ValueError(f"max_city_date_exposure must be positive, got {self.max_city_date_exposure}")
+        if self.max_daily_exposure <= 0:
+            raise ValueError(f"max_daily_exposure must be positive, got {self.max_daily_exposure}")
+        if self.flat_size_usd <= 0:
+            raise ValueError(f"flat_size_usd must be positive, got {self.flat_size_usd}")
 
     @classmethod
     def from_env(cls) -> Config:
@@ -241,4 +307,10 @@ class Config:
             venue=os.getenv("VENUE", "sim"),
             warm_bias_f=float(os.getenv("WARM_BIAS_F", "0.0")),
             min_market_price=float(os.getenv("MIN_MARKET_PRICE", "0.08")),
+            block_yes_side=os.getenv("BLOCK_YES_SIDE", "true").lower() in ("true", "1", "yes"),
+            max_city_date_exposure=float(os.getenv("MAX_CITY_DATE_EXPOSURE", "50.0")),
+            max_daily_exposure=float(os.getenv("MAX_DAILY_EXPOSURE", "200.0")),
+            use_flat_sizing=os.getenv("USE_FLAT_SIZING", "true").lower() in ("true", "1", "yes"),
+            flat_size_usd=float(os.getenv("FLAT_SIZE_USD", "15.0")),
+            block_intl_exact=os.getenv("BLOCK_INTL_EXACT", "true").lower() in ("true", "1", "yes"),
         )

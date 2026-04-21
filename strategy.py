@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 
 from simmer_sdk.sizing import expected_value, size_position
 
-from config import CITY_TIERS, Config
+from config import CITY_ICAO, CITY_TIERS, Config
 from depth import effective_fill_price, fetch_orderbook, max_safe_bet, calculate_depth
 from scanner import WeatherContract
 
@@ -89,24 +89,23 @@ def evaluate_contract(
     if days_out < 0 or days_out > config.max_forecast_days:
         return None
 
+    # ---- Block international exact bins (58% resolution mismatch) ----
+    if config.block_intl_exact and contract.market_type == "exact":
+        icao = CITY_ICAO.get(contract.city)
+        if icao is None or not icao.startswith("K"):
+            return None
+
     # ---- Edge calculation for both sides ----
     yes_edge = noaa_prob - contract.yes_price
     no_edge = (1.0 - noaa_prob) - contract.no_price
 
-    # ---- Exact market gate: only allow NO side ----
-    # Exact bins (~1.8°F) are too narrow for model MAE (~2.9°F).
-    # YES on exact requires the temp to land in a tiny window — model can't
-    # reliably predict that. NO on exact (betting it WON'T be exactly X°F)
-    # is structurally sound.
-    if contract.market_type == "exact":
-        if no_edge >= config.min_edge:
-            side = "no"
-            edge = no_edge
-            p_win = 1.0 - noaa_prob
-            market_price = contract.no_price
-        else:
-            return None
-    # ---- Pick the side with the larger edge ----
+    # ---- Side selection ----
+    if config.block_yes_side:
+        # v4: block YES entirely — 2W/11L all-time, model edge is NO-side only
+        side = "no"
+        edge = no_edge
+        p_win = 1.0 - noaa_prob
+        market_price = contract.no_price
     elif yes_edge >= no_edge:
         side = "yes"
         edge = yes_edge
@@ -117,19 +116,6 @@ def evaluate_contract(
         edge = no_edge
         p_win = 1.0 - noaa_prob
         market_price = contract.no_price
-
-    # ---- YES-side edge premium ----
-    # YES trades have 10% historical win rate — require extra edge to take them.
-    YES_EDGE_PREMIUM = 0.10
-    if side == "yes" and edge < config.min_edge + YES_EDGE_PREMIUM:
-        # Try NO side as fallback
-        if no_edge >= config.min_edge:
-            side = "no"
-            edge = no_edge
-            p_win = 1.0 - noaa_prob
-            market_price = contract.no_price
-        else:
-            return None
 
     # ---- Minimum price filter (skip extreme prices) ----
     if market_price < config.min_market_price:
@@ -142,29 +128,31 @@ def evaluate_contract(
     # ---- EV and position sizing ----
     ev = expected_value(p_win, market_price)
 
-    suggested_amount = size_position(
-        p_win=p_win,
-        market_price=market_price,
-        bankroll=config.bankroll,
-        method="fractional_kelly",
-        kelly_multiplier=config.kelly_multiplier,
-        min_ev=0.0,
-    )
+    if config.use_flat_sizing:
+        suggested_amount = config.flat_size_usd
+    else:
+        suggested_amount = size_position(
+            p_win=p_win,
+            market_price=market_price,
+            bankroll=config.bankroll,
+            method="fractional_kelly",
+            kelly_multiplier=config.kelly_multiplier,
+            min_ev=0.0,
+        )
 
     # Cap at max allowable fraction of bankroll
     max_amount = config.max_position_fraction * config.bankroll
     suggested_amount = min(suggested_amount, max_amount)
 
     # ---- Notional exposure cap ----
-    # Prevent penny-priced contracts from creating outsized notional exposure.
-    # E.g., $10 at $0.03/share = 333 shares = $333 notional payout.
-    MAX_NOTIONAL_RATIO = 5.0
+    # Cap max payout so penny-priced contracts don't create outsized exposure.
+    # E.g., $10 at $0.03 = 333 shares = $333 payout. Cap payout at 5x max position.
+    MAX_PAYOUT_RATIO = 5.0
     if market_price > 0:
-        shares = suggested_amount / market_price
-        notional = shares * 1.0  # max payout per share
-        if notional > suggested_amount * MAX_NOTIONAL_RATIO:
-            suggested_amount = market_price * (suggested_amount * MAX_NOTIONAL_RATIO) / 1.0
-            suggested_amount = round(suggested_amount, 2)
+        max_payout = MAX_PAYOUT_RATIO * max_amount
+        max_cost_for_payout = max_payout * market_price
+        if suggested_amount > max_cost_for_payout:
+            suggested_amount = round(max_cost_for_payout, 2)
 
     # Don't emit a signal for zero-size positions
     if suggested_amount <= 0:
