@@ -223,7 +223,14 @@ CITY_TIMEZONE: dict[str, str] = {
     "Wuhan":         "Asia/Shanghai",
 }
 
-MODEL_VERSION: str = "v5"
+# Minimum model probability used for edge calculation on exact bins.
+# Calibration regression (n=89 exact trades) shows actual YES hit rate ~30%
+# regardless of model assignment. Floor at 0.12 prevents inflated NO edges
+# on near-zero model_prob predictions. Applied in edge calc only — raw model_prob
+# is still logged separately for calibration tracking.
+EXACT_PROB_FLOOR: float = 0.12
+
+MODEL_VERSION: str = "v6"
 
 
 @dataclass
@@ -248,7 +255,7 @@ class Config:
     max_daily_exposure: float = 200.0      # max total USD deployed per target date
     use_flat_sizing: bool = True           # flat $N per trade instead of Kelly
     flat_size_usd: float = 15.0            # flat position size when use_flat_sizing=True
-    block_intl_exact: bool = True          # block exact-bin trades for international cities
+    block_intl_exact: bool = False         # block exact-bin trades for international cities
 
     def __repr__(self) -> str:
         return (
@@ -312,5 +319,5 @@ class Config:
             max_daily_exposure=float(os.getenv("MAX_DAILY_EXPOSURE", "200.0")),
             use_flat_sizing=os.getenv("USE_FLAT_SIZING", "true").lower() in ("true", "1", "yes"),
             flat_size_usd=float(os.getenv("FLAT_SIZE_USD", "15.0")),
-            block_intl_exact=os.getenv("BLOCK_INTL_EXACT", "true").lower() in ("true", "1", "yes"),
+            block_intl_exact=os.getenv("BLOCK_INTL_EXACT", "false").lower() in ("true", "1", "yes"),
         )

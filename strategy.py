@@ -12,7 +12,7 @@ from datetime import date
 
 from simmer_sdk.sizing import expected_value, size_position
 
-from config import CITY_ICAO, CITY_TIERS, Config
+from config import CITY_ICAO, CITY_TIERS, Config, EXACT_PROB_FLOOR
 from depth import effective_fill_price, fetch_orderbook, max_safe_bet, calculate_depth
 from scanner import WeatherContract
 
@@ -35,6 +35,7 @@ class Signal:
     city_tier: str          # "A", "B", or "C"
     confidence: str         # "high", "medium", or "low"
     ensemble_std: float | None = None      # ensemble standard deviation (°F)
+    model_prob_adj: float | None = None    # model_prob after EXACT_PROB_FLOOR (None if unchanged)
     # Depth-aware fields (populated after orderbook analysis)
     max_fillable: float | None = None       # max USD fillable from book depth
     effective_price: float | None = None    # VWAP fill price for suggested_amount
@@ -96,25 +97,30 @@ def evaluate_contract(
             return None
 
     # ---- Edge calculation for both sides ----
-    yes_edge = noaa_prob - contract.yes_price
-    no_edge = (1.0 - noaa_prob) - contract.no_price
+    # For exact bins: floor model_prob at EXACT_PROB_FLOOR to correct for systematic
+    # overconfidence (model assigns 2-10% but actual hit rate is ~30%).
+    model_prob_for_edge = noaa_prob
+    if contract.market_type == "exact":
+        model_prob_for_edge = max(noaa_prob, EXACT_PROB_FLOOR)
+    yes_edge = model_prob_for_edge - contract.yes_price
+    no_edge = (1.0 - model_prob_for_edge) - contract.no_price
 
     # ---- Side selection ----
     if config.block_yes_side:
         # v4: block YES entirely — 2W/11L all-time, model edge is NO-side only
         side = "no"
         edge = no_edge
-        p_win = 1.0 - noaa_prob
+        p_win = 1.0 - model_prob_for_edge
         market_price = contract.no_price
     elif yes_edge >= no_edge:
         side = "yes"
         edge = yes_edge
-        p_win = noaa_prob
+        p_win = model_prob_for_edge
         market_price = contract.yes_price
     else:
         side = "no"
         edge = no_edge
-        p_win = 1.0 - noaa_prob
+        p_win = 1.0 - model_prob_for_edge
         market_price = contract.no_price
 
     # ---- Minimum price filter (skip extreme prices) ----
@@ -158,9 +164,17 @@ def evaluate_contract(
     if suggested_amount <= 0:
         return None
 
+    # ---- Reduce size for high-edge exact bins (calibration overconfidence) ----
+    # High computed edge on exact bins is most likely inflated (τ = -0.146).
+    # Cap to $10 instead of flat $15 to reduce capital on worst-calibrated signals.
+    if contract.market_type == "exact" and edge > 0.25:
+        suggested_amount = min(suggested_amount, 10.0)
+
     # ---- Confidence ----
     city_tier = CITY_TIERS.get(contract.city, "C")
     confidence = _classify_confidence(edge, city_tier, ensemble_std)
+
+    model_prob_adj = round(model_prob_for_edge, 4) if model_prob_for_edge != noaa_prob else None
 
     return Signal(
         contract=contract,
@@ -173,6 +187,7 @@ def evaluate_contract(
         city_tier=city_tier,
         confidence=confidence,
         ensemble_std=round(ensemble_std, 2) if ensemble_std is not None else None,
+        model_prob_adj=model_prob_adj,
     )
 
 

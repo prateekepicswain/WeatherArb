@@ -142,6 +142,7 @@ def log_paper_trade(signal) -> None:
         "threshold_f": c.threshold_f,
         "threshold_hi_f": c.threshold_hi_f,
         "model_prob": round(signal.noaa_prob, 4),
+        "model_prob_adj": round(signal.model_prob_adj, 4) if signal.model_prob_adj is not None else None,
         "market_price": round(signal.market_price, 4),
         "edge": round(signal.edge, 4),
         "side": signal.side,

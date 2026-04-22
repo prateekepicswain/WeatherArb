@@ -2,23 +2,27 @@
 
 Weather arbitrage bot. Compares NOAA ensemble forecasts against Polymarket weather contract prices, identifies mispricings, validates orderbook depth.
 
-## Status (2026-04-21)
+## Status (2026-04-22)
 
-**Model v5 deployed.** Major data source fix + strategy recalibration based on Citadel quant analysis:
+**Model v6 deployed.** Calibration regression on 117 trades revealed exact-bin model overconfidence (actual hit rate ~30% vs model's 2-10%). v6 applies a principled probability floor and re-enables international exact bins.
 
-v4 honest results (after METAR fix): 31W/28L, P&L +$44.22. Previous +$81.55 included ~$37 of resolution luck from Open-Meteo grid vs WU station mismatch.
+v5 cumulative baseline (117 resolved trades): 70W/47L (60% WR), P&L +$59.71. Core NO exact+range: -$21.44 on 99 trades. Exceedance arm: +$88.67 on 4 trades (the real alpha). Kendall τ(edge, won) = −0.146 (edge negatively correlated with winning → inflated by model overconfidence).
 
-v5 fixes:
-1. **IEM METAR for resolution** — Replaced Open-Meteo Archive (grid-interpolated) with IEM ASOS/METAR station data for `actual_high_f` in outcomes. Same underlying source as Weather Underground (Polymarket's oracle). **Mismatch dropped 58% → 11%.**
-2. **Fixed ICAO station codes** — Paris: LFPG→LFPB (Le Bourget), London: EGLL→EGLC (City Airport). These were wrong stations, causing systematic bias.
-3. **Flat sizing** — Replaced Kelly (which amplified miscalibrated edges) with flat $15/trade. `config.use_flat_sizing=True`.
-4. **Block international exact bins** — 58% mismatch on ~1.8°F bins is structural (grid vs station). `config.block_intl_exact=True`. US exact bins (MOS-based) still allowed.
-5. **Daily aggregate exposure cap** — `config.max_daily_exposure=$200`. Limits total capital per target date.
+v6 fixes (2026-04-22):
+1. **EXACT_PROB_FLOOR = 0.12** — Floors `model_prob` for exact bins before edge calculation. Calibration showed actual hit rate ~30% across all model_prob < 0.15 buckets; floor prevents inflated edge on near-zero probability assignments. `config.EXACT_PROB_FLOOR`.
+2. **$10 sizing for high-edge exact** — When computed edge > 0.25 on exact bins, position capped at $10 (vs flat $15). Regression showed 41% WR on edge > 0.25 exact — worst performing segment.
+3. **Re-enable intl exact bins** — Reverted `BLOCK_INTL_EXACT=True` (v5) to `False`. With METAR resolution at ~3% mismatch, the original 58% reason is gone. Prob floor provides a principled filter instead of an outright ban.
+4. **model_prob_adj logging** — `paper_trades.jsonl` now records `model_prob_adj` (the floored value) when different from raw `model_prob`, for calibration tracking.
+5. **MODEL_VERSION = "v6"** — Use `python analyse.py --model-version v6` to isolate v6 forward evaluation.
 
-Previous fixes (v3-v4, still active):
-- NO-only trading, per-city-date $50 cap, per-city bias corrections, notional exposure cap (5x), empirical sigma floor, dedup, fee accounting (2%), enhanced scoring.
+v6 kill criteria (evaluated over first 40 resolved v6 NO-side trades):
+- **Halt exact trading** if NO-side exact WR < 60%
+- **Full pause** if cumulative P&L < −$100
+- **Immediate pause** if rolling 10-trade WR < 35% at any point
+- **Declare v6 working** if 60+ resolved trades with WR ≥ 65% and P&L positive
 
-**Next step:** Accumulate v5 data for 15-20 days. The remaining 6/57 (11%) disagreements are bin-boundary edge cases — acceptable.
+Previous fixes (v3-v5, still active):
+- IEM METAR for resolution (mismatch 58%→3%), fixed ICAO codes (Paris: LFPB, London: EGLC), flat $15 base sizing, NO-only trading, per-city-date $50 cap, per-city bias corrections, notional exposure cap (5x), empirical sigma floor, dedup, fee accounting (2%), $200 daily exposure cap.
 
 ---
 
@@ -124,9 +128,9 @@ Env vars from `.env` (gitignored). Template: `.env.template`.
 - True independent N = 29 unique city-dates, not 59 trades.
 - Robinhood has NO API for prediction markets (app-only, Kalshi-powered underneath).
 
-## Next Steps (as of 2026-04-21)
-1. **Accumulate v5 data** — cron running 10AM/6PM daily. Target 200+ unique city-date observations.
-2. **Update per-city bias with METAR** — `CITY_BIAS_F` should be recomputed using METAR actuals (not Open-Meteo archive). Run `--refresh-temps` first.
+## Next Steps (as of 2026-04-22)
+1. **Monitor v6 kill criteria** — watch first 40 resolved v6 NO-side trades. Use `python analyse.py --model-version v6` daily. Halt triggers: exact WR < 60%, P&L < -$100, rolling 10-WR < 35%.
+2. **Update per-city bias with METAR** — `CITY_BIAS_F` should be recomputed using METAR actuals (not Open-Meteo archive). Run `--refresh-temps` first. International cities (Singapore, Chengdu, Beijing) show 2-6°F bias.
 3. **Kalshi integration** — API researched, 5 US cities, RSA-PSS auth, `kalshi-python-sync` SDK. Needs `kalshi_client.py`.
 4. **Test suite** — unit tests for METAR fetch, probability functions, strategy evaluation.
-5. **Go live** — only after Brier < 0.25 and positive P&L over 200+ independent city-dates.
+5. **Go live** — only after Brier < 0.25 and positive P&L over 200+ independent city-dates with v6.
